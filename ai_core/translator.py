@@ -12,11 +12,6 @@ except ImportError:
     types = None
 
 try:
-    from openai import OpenAI
-except ImportError:
-    OpenAI = None
-
-try:
     from dotenv import load_dotenv
 except ImportError:
     def load_dotenv(*args, **kwargs):
@@ -54,18 +49,6 @@ def _gemini_client(api_key: str | None = None):
         if (genai and types)
         else None
     )
-
-
-def _openai_client(api_key: str | None = None):
-    """Create OpenAI client with provided API key."""
-    if not api_key or not OpenAI:
-        return None
-    
-    api_key = api_key.strip()
-    if not api_key:
-        return None
-    
-    return OpenAI(api_key=api_key, timeout=120.0)
 
 
 def _deepl_client(api_key: str | None = None):
@@ -141,13 +124,33 @@ def translate_batch_dict(
             _safe_log(f"❌ ERROR: Failed to load API keys from database: {e}")
             return {}
     
-    # Use provided api_key as Gemini key if given
+    # Use provided api_key or fallback DEEPL_API_KEY / GEMINI_API_KEY env vars if project has no saved key
+    if not deepl_key:
+        env_deepl_key = os.getenv("DEEPL_API_KEY", "").strip()
+        if env_deepl_key and not env_deepl_key.lower().startswith(("your_", "replace_", "<")):
+            deepl_key = env_deepl_key
     if api_key and not gemini_key:
         gemini_key = api_key
+    if not gemini_key:
+        env_gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if env_gemini_key and not env_gemini_key.lower().startswith(("your_", "replace_", "<")):
+            gemini_key = env_gemini_key
+
+    glossary_rules = ""
+    if project_id:
+        try:
+            from services.settings_service import SettingsService
+            entries = SettingsService().list_glossary(project_id)
+            if entries:
+                lines = "\n".join(f"- {e.source_term} -> {e.target_term}" for e in entries)
+                glossary_rules = f"\nMandatory Custom Glossary (always use these exact Vietnamese terms):\n{lines}\n"
+        except Exception:
+            glossary_rules = ""
 
     prompt = (
         "You are a professional manga translator. Translate the following Japanese dialogue "
         "to Vietnamese naturally, concisely, emotionally, and with consistent pronouns across the page.\n"
+        f"{glossary_rules}"
         "CRITICAL: Return ONLY a valid JSON object with EXACT same keys (IDs) as input, "
         "values are Vietnamese translations. No markdown, no extra text.\n\n"
         f"Input data:\n{json.dumps(ja_dict, ensure_ascii=False, indent=2)}"
@@ -157,10 +160,8 @@ def translate_batch_dict(
     candidate_models = list(dict.fromkeys(
         model for model in (
             configured_model,
-            "gemini-3.6-flash",
             "gemini-2.5-flash",
-            "gemini-3.5-flash",
-            "gemini-3.8-flash",
+            "gemini-2.0-flash",
             "gemini-flash-latest",
         )
         if model
@@ -202,47 +203,48 @@ def translate_batch_dict(
     else:
         _safe_log("⚠️ No DeepL API key found, trying Gemini...")
 
-    # === TRY GEMINI (Single model, short timeout) ===
+    # === TRY GEMINI FALLBACK ===
     if gemini_key:
-        _safe_log(f"→ Sending {len(ja_dict)} regions to Gemini [gemini-3.6-flash]...")
         client = _gemini_client(gemini_key)
         if client:
-            try:
-                response = client.models.generate_content(
-                    model="gemini-3.6-flash",
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        temperature=0.3,
-                        max_output_tokens=8192,
-                    ),
-                )
-                response_text = (response.text or "").strip()
-                _safe_log(f"  Raw response length: {len(response_text)} chars")
-                
-                if response_text.startswith("```"):
-                    response_text = response_text.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-                
-                parsed = json.loads(response_text)
-                if isinstance(parsed, dict):
-                    translations = {}
-                    for key in ja_dict:
-                        if key in parsed and _valid_translation(parsed[key]):
-                            translations[key] = str(parsed[key]).strip()
-                    
-                    if len(translations) == len(ja_dict):
-                        _safe_log(f"✓ Gemini translated {len(translations)} regions successfully!")
-                        return translations
-                    elif translations:
-                        _safe_log(f"✓ Gemini partial: {len(translations)}/{len(ja_dict)} translated")
-                        return translations
+            for model_name in candidate_models:
+                _safe_log(f"→ Sending {len(ja_dict)} regions to Gemini [{model_name}]...")
+                try:
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            temperature=0.3,
+                            max_output_tokens=8192,
+                        ),
+                    )
+                    response_text = (response.text or "").strip()
+                    _safe_log(f"  Raw response length: {len(response_text)} chars")
+
+                    if response_text.startswith("```"):
+                        response_text = response_text.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+
+                    parsed = json.loads(response_text)
+                    if isinstance(parsed, dict):
+                        translations = {}
+                        for key in ja_dict:
+                            if key in parsed and _valid_translation(parsed[key]):
+                                translations[key] = str(parsed[key]).strip()
+
+                        if len(translations) == len(ja_dict):
+                            _safe_log(f"✓ Gemini translated {len(translations)} regions successfully!")
+                            return translations
+                        elif translations:
+                            _safe_log(f"✓ Gemini partial: {len(translations)}/{len(ja_dict)} translated")
+                            return translations
+                        else:
+                            _safe_log("⚠️ Gemini returned no valid translations")
                     else:
-                        _safe_log("⚠️ Gemini returned no valid translations")
-                else:
-                    _safe_log(f"⚠️ Gemini response is not a dict")
-            except Exception as e:
-                err_str = str(e)
-                _safe_log(f"⚠️ Gemini error: {err_str[:200]}")
+                        _safe_log("⚠️ Gemini response is not a dict")
+                except Exception as e:
+                    err_str = str(e)
+                    _safe_log(f"⚠️ Gemini [{model_name}] error: {err_str[:200]}")
         else:
             _safe_log("⚠️ Gemini client unavailable")
     else:

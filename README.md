@@ -1,6 +1,6 @@
 # ACL — Automated Comic Localization (C1SE.80)
 
-Hệ thống Web hỗ trợ dịch thuật và biên tập truyện tranh tự động từ tiếng Nhật sang tiếng Việt (**YOLOv8 Bubble Detection → MangaOCR → Interactive Review → LaMa Inpainting → Gemini Batch Translation + Custom Glossary → Collision-Aware Typesetting**).
+Hệ thống Web hỗ trợ dịch thuật và biên tập truyện tranh tự động từ tiếng Nhật sang tiếng Việt (**YOLOv8 Bubble Detection → MangaOCR → Interactive Review → LaMa Inpainting → DeepL / Gemini Translation + Custom Glossary → Collision-Aware Typesetting**).
 
 ---
 

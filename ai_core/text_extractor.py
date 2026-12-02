@@ -2,9 +2,11 @@ import os
 from pathlib import Path
 from PIL import Image
 
-# Tự động xác định thư mục gốc và đường dẫn trọng số YOLO
+# Tự động xác định thư mục gốc và đường dẫn trọng số YOLO (hỗ trợ override qua biến môi trường khi deploy Cloud)
 BASE_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_YOLO_WEIGHTS = str(BASE_DIR / "models" / "yolo" / "manga_v14" / "weights" / "best.pt")
+DEFAULT_YOLO_WEIGHTS = os.getenv("YOLO_WEIGHTS_PATH") or str(
+    BASE_DIR / "models" / "yolo" / "manga_v14" / "weights" / "best.pt"
+)
 
 torch = None
 YOLO = None
