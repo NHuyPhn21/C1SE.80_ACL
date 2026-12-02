@@ -148,6 +148,11 @@ class SettingsService:
         provider: str,
         api_key: str,
     ) -> None:
+        clean_provider = provider.strip().lower()
+        if clean_provider not in ("gemini", "deepl"):
+            raise SettingsServiceError(
+                "Unsupported translation provider. Choose 'gemini' or 'deepl'."
+            )
         clean_key = api_key.strip()
         if not clean_key:
             raise SettingsServiceError("API key is required.")
@@ -158,7 +163,7 @@ class SettingsService:
                 db.query(ApiKeyConfig)
                 .filter(
                     ApiKeyConfig.project_id == project_id,
-                    ApiKeyConfig.provider == provider,
+                    ApiKeyConfig.provider == clean_provider,
                 )
                 .first()
             )
@@ -168,7 +173,7 @@ class SettingsService:
             if row is None:
                 row = ApiKeyConfig(
                     project_id=project_id,
-                    provider=provider,
+                    provider=clean_provider,
                     encrypted_key=encrypted,
                     is_active=True,
                 )
@@ -178,6 +183,28 @@ class SettingsService:
                 row.is_active = True
 
             db.commit()
+        finally:
+            db.close()
+
+    def delete_api_key(
+        self,
+        project_id: int,
+        provider: str,
+    ) -> None:
+        clean_provider = provider.strip().lower()
+        db = self.session_factory()
+        try:
+            row = (
+                db.query(ApiKeyConfig)
+                .filter(
+                    ApiKeyConfig.project_id == project_id,
+                    ApiKeyConfig.provider == clean_provider,
+                )
+                .first()
+            )
+            if row is not None:
+                db.delete(row)
+                db.commit()
         finally:
             db.close()
 

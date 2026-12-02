@@ -94,13 +94,25 @@ class SettingsAndTypesettingTests(unittest.TestCase):
             initialize_database=False,
         )
         service.save_api_key(self.project_id, "gemini", "secret-api-key")
+        service.save_api_key(self.project_id, "deepl", "deepl-secret-key:fx")
         db = self.session_factory()
-        stored = db.query(ApiKeyConfig).one()
-        self.assertNotEqual(stored.encrypted_key, "secret-api-key")
+        stored = db.query(ApiKeyConfig).all()
+        self.assertEqual(len(stored), 2)
+        for row in stored:
+            self.assertNotIn(row.encrypted_key, ("secret-api-key", "deepl-secret-key:fx"))
         db.close()
         self.assertEqual(
             service.load_api_key(self.project_id, "gemini"), "secret-api-key"
         )
+        self.assertEqual(
+            service.load_api_key(self.project_id, "deepl"), "deepl-secret-key:fx"
+        )
+        service.delete_api_key(self.project_id, "deepl")
+        self.assertIsNone(service.load_api_key(self.project_id, "deepl"))
+
+        from services.settings_service import SettingsServiceError
+        with self.assertRaises(SettingsServiceError):
+            service.save_api_key(self.project_id, "unsupported_provider", "invalid-key")
 
     def test_save_translation_calls_renderer_and_updates_page(self) -> None:
         expected_output = BASE_DIR / "data" / "rendered_pages" / "final_page.png"

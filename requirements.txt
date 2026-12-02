@@ -105,7 +105,7 @@ google-genai==2.33.0
 deep-translator==1.11.4
 torch==2.5.1
 torchvision==0.20.1
-openai
+deepl
 python-dotenv
 transformers==4.41.2
 fastapi

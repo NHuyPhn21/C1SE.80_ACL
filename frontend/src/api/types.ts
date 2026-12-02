@@ -19,7 +19,15 @@ export type QuotaUsage = {
 };
 export type SettingsSnapshot = {
   user: { id: number; full_name: string; email: string; role: string; created_at: string | null };
-  providers: { gemini: boolean; sendgrid: boolean };
+  providers: {
+    gemini: boolean;
+    deepl: boolean;
+    custom_gemini?: boolean;
+    custom_deepl?: boolean;
+    default_gemini?: boolean;
+    default_deepl?: boolean;
+    smtp: boolean;
+  };
   quota_usage?: QuotaUsage;
 };
 export type GlossaryTerm = {

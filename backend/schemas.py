@@ -16,7 +16,7 @@ class OcrDraftRequest(BaseModel):
 
 class ApiKeyRequest(BaseModel):
     project_id: int
-    provider: str = "gemini"
+    provider: Literal["gemini", "deepl"] = "gemini"
     api_key: str
 
 

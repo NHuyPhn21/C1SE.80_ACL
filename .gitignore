@@ -2,9 +2,14 @@
 manga_dataset/
 data/
 
-# Bỏ qua các file kết quả và trọng số của YOLO
-models/yolo/
-*.pt
+# Bỏ qua các file kết quả và trọng số huấn luyện thừa của YOLO, chỉ giữ lại best.pt (6.2MB) để deploy Cloud
+models/yolo/*
+!models/yolo/manga_v14/
+models/yolo/manga_v14/*
+!models/yolo/manga_v14/weights/
+models/yolo/manga_v14/weights/*
+!models/yolo/manga_v14/weights/best.pt
+/*.pt
 
 # Bỏ qua file Database cục bộ
 acl.db

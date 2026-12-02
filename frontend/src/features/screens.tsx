@@ -27,6 +27,7 @@ import {
   saveOcrDraft,
   flagPage,
   pageDownloadUrl,
+  resetApiKey,
   restoreBubble,
   saveApiKey,
   startProjectQueue,
@@ -1612,14 +1613,14 @@ export function QueueScreen({
                 label={completed ? "Translation Provider" : "Review Queue"}
                 value={
                   completed
-                    ? "Gemini + Glossary"
+                    ? "DeepL / Gemini"
                     : String(
                         queue.pages.filter(
                           (page) => page.status === "REVIEW" || page.status === "AWAITING_REVIEW",
                         ).length,
                       )
                 }
-                detail={completed ? "Batch LLM & Custom Glossary" : "Pages awaiting review"}
+                detail={completed ? "DeepL + Gemini & Custom Glossary" : "Pages awaiting review"}
               />
             </div>
 
@@ -1932,7 +1933,7 @@ export function ChapterScreen({
             <select defaultValue="Vietnamese">
               <option>Vietnamese</option>
             </select>
-            <small>● Translator: Gemini + Custom Glossary</small>
+            <small>● Translator: DeepL + Gemini &amp; Custom Glossary</small>
           </div>
         </div>
 
@@ -2462,7 +2463,14 @@ export function SettingsScreen({
         {!settings ? (
           <div className="dashboard-empty">Loading settings...</div>
         ) : tab === "api" ? (
-          <ApiSettings settings={settings} userId={session.user.id} projects={projects} />
+          <ApiSettings
+            settings={settings}
+            userId={session.user.id}
+            projects={projects}
+            onRefresh={(selectedProjectId) =>
+              getSettings(session.user.id, selectedProjectId).then(setSettings)
+            }
+          />
         ) : tab === "glossary" ? (
           <div className="settings-section">
             <div className="settings-section-heading">
@@ -2680,12 +2688,15 @@ export function ApiSettings({
   settings,
   userId,
   projects,
+  onRefresh,
 }: {
   settings: SettingsSnapshot;
   userId: string;
   projects: ProjectSummary[];
+  onRefresh: (projectId?: number) => Promise<void>;
 }) {
   const [projectId, setProjectId] = useState(projects[0]?.id ?? 0);
+  const [provider, setProvider] = useState<"deepl" | "gemini">("deepl");
   const [apiKey, setApiKey] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -2695,31 +2706,68 @@ export function ApiSettings({
     if (!projectId && projects[0]) setProjectId(projects[0].id);
   }, [projectId, projects]);
 
+  useEffect(() => {
+    if (projectId) {
+      void onRefresh(projectId);
+    }
+  }, [projectId]);
+
+  const hasCustomKey =
+    provider === "deepl"
+      ? Boolean(settings.providers.custom_deepl)
+      : Boolean(settings.providers.custom_gemini);
+  const hasDefaultKey =
+    provider === "deepl"
+      ? Boolean(settings.providers.default_deepl)
+      : Boolean(settings.providers.default_gemini);
+  const isReady =
+    provider === "deepl"
+      ? Boolean(settings.providers.deepl)
+      : Boolean(settings.providers.gemini);
+
   const save = async () => {
     if (!projectId || !apiKey.trim()) return;
     try {
-      await saveApiKey(userId, projectId, apiKey);
+      const res = await saveApiKey(userId, projectId, apiKey, provider);
       setApiKey("");
-      setMessage("API key saved securely.");
+      setMessage(res.message);
       setError("");
+      await onRefresh(projectId);
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Unable to save API key.");
     }
   };
 
+  const resetToDefault = async () => {
+    if (!projectId) return;
+    try {
+      const res = await resetApiKey(userId, projectId, provider);
+      setApiKey("");
+      setMessage(res.message);
+      setError("");
+      await onRefresh(projectId);
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error ? requestError.message : "Unable to revert to default key.",
+      );
+    }
+  };
+
   const test = async () => {
-    if (!projectId || (!apiKey.trim() && !settings.providers.gemini)) return;
+    if (!projectId || (!apiKey.trim() && !isReady)) return;
     setTesting(true);
     setError("");
     setMessage("");
     try {
       const result = apiKey.trim()
-        ? await testApiKey(projectId, apiKey)
-        : await testSavedApiKey(userId, projectId);
+        ? await testApiKey(projectId, apiKey, provider)
+        : await testSavedApiKey(userId, projectId, provider);
       setMessage(result.message);
     } catch (requestError) {
       setError(
-        requestError instanceof Error ? requestError.message : "Gemini connection failed.",
+        requestError instanceof Error
+          ? requestError.message
+          : `${provider.toUpperCase()} connection failed.`,
       );
     } finally {
       setTesting(false);
@@ -2738,11 +2786,21 @@ export function ApiSettings({
   return (
     <>
       <div className="settings-card api-card">
-        <h2>Cloud LLM API key</h2>
-        <p>Used by the translation client. Stored server-side and never exposed to the frontend.</p>
+        <h2>Translation API Keys (DeepL &amp; Gemini)</h2>
+        <p>
+          All projects automatically use the system&apos;s default DeepL &amp; Gemini keys. You may
+          optionally save your own personal key below to override for a specific project.
+        </p>
         <label>
           Project
-          <select value={projectId} onChange={(event) => setProjectId(Number(event.target.value))}>
+          <select
+            value={projectId}
+            onChange={(event) => {
+              setProjectId(Number(event.target.value));
+              setMessage("");
+              setError("");
+            }}
+          >
             <option value={0}>Select project</option>
             {projects.map((project) => (
               <option key={project.id} value={project.id}>
@@ -2753,23 +2811,36 @@ export function ApiSettings({
         </label>
         <label>
           Provider
-          <select defaultValue="gemini">
-            <option value="gemini">● Gemini (Google DeepMind)</option>
+          <select
+            value={provider}
+            onChange={(event) => {
+              setProvider(event.target.value as "deepl" | "gemini");
+              setApiKey("");
+              setMessage("");
+              setError("");
+            }}
+          >
+            <option value="deepl">● DeepL API (Primary Manga Translator)</option>
+            <option value="gemini">● Google Gemini (Context LLM Fallback)</option>
           </select>
         </label>
         <label>
-          API key
+          Custom API key (Optional)
           <input
             type="password"
             value={apiKey}
             onChange={(event) => setApiKey(event.target.value)}
             placeholder={
-              settings.providers.gemini
-                ? "Enter a new key to replace the current key"
-                : "Paste Gemini API key"
+              hasCustomKey
+                ? `Enter a new ${provider.toUpperCase()} key to replace your custom key`
+                : hasDefaultKey
+                  ? `Using system default ${provider.toUpperCase()} key — paste here to use your own`
+                  : `Paste ${provider.toUpperCase()} API key`
             }
           />
-          <small>Saved encrypted on the server and used by new pipeline tasks.</small>
+          <small>
+            Encrypted with Fernet (AES-128) on the server and never exposed to the browser.
+          </small>
         </label>
         {(error || message) && (
           <div className={error ? "dashboard-error" : "typesetting-message"}>
@@ -2777,14 +2848,24 @@ export function ApiSettings({
           </div>
         )}
         <div className="api-actions">
-          <span className={settings.providers.gemini ? "configured" : "missing"}>
-            ● {settings.providers.gemini ? "Configured" : "Not configured"}
+          <span className={isReady ? "configured" : "missing"}>
+            ●{" "}
+            {hasCustomKey
+              ? "Using Custom Key"
+              : hasDefaultKey
+                ? "Using System Default Key"
+                : "Not Configured"}
           </span>
+          {hasCustomKey && (
+            <button type="button" onClick={() => void resetToDefault()}>
+              Use Default Key
+            </button>
+          )}
           <button disabled={!projectId || !apiKey.trim()} onClick={() => void save()}>
-            Save key
+            Save Custom Key
           </button>
           <button
-            disabled={!projectId || (!apiKey.trim() && !settings.providers.gemini) || testing}
+            disabled={!projectId || (!apiKey.trim() && !isReady) || testing}
             onClick={() => void test()}
           >
             {testing ? "Testing..." : "Test Connection"}

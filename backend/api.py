@@ -40,6 +40,7 @@ from backend.schemas import (
 from services.auth_service import AuthServiceError, SqliteAuthService
 from services.password_reset_mailer import (
     PasswordResetDeliveryError,
+    is_email_delivery_configured,
     send_password_reset_email,
 )
 from services.workspace_service import WorkspaceService, WorkspaceServiceError
@@ -442,26 +443,51 @@ def _accessible_project_ids(db: Session, user_id: int) -> list[int]:
     return [row[0] for row in rows]
 
 
+def _has_real_env_key(env_name: str) -> bool:
+    val = os.getenv(env_name, "").strip()
+    if not val:
+        return False
+    return not val.lower().startswith(("your_", "replace_", "<"))
+
+
 @router.get("/settings")
-def get_settings(user_id: int) -> dict:
+def get_settings(user_id: int, project_id: int | None = None) -> dict:
     db = SessionLocal()
     try:
         user = db.query(User).filter(User.id == user_id).first()
         if user is None:
             raise HTTPException(status_code=404, detail="User not found")
         accessible_ids = _accessible_project_ids(db, user_id)
-        has_gemini = False
-        if accessible_ids:
-            has_gemini = (
+        scope_ids = (
+            [project_id]
+            if (project_id is not None and project_id in accessible_ids)
+            else accessible_ids
+        )
+        custom_gemini = False
+        custom_deepl = False
+        if scope_ids:
+            custom_gemini = (
                 db.query(ApiKeyConfig)
                 .filter(
-                    ApiKeyConfig.project_id.in_(accessible_ids),
+                    ApiKeyConfig.project_id.in_(scope_ids),
                     ApiKeyConfig.provider == "gemini",
                     ApiKeyConfig.is_active.is_(True),
                 )
                 .first()
                 is not None
             )
+            custom_deepl = (
+                db.query(ApiKeyConfig)
+                .filter(
+                    ApiKeyConfig.project_id.in_(scope_ids),
+                    ApiKeyConfig.provider == "deepl",
+                    ApiKeyConfig.is_active.is_(True),
+                )
+                .first()
+                is not None
+            )
+        default_gemini = _has_real_env_key("GEMINI_API_KEY")
+        default_deepl = _has_real_env_key("DEEPL_API_KEY")
         return {
             "user": {
                 "id": user.id,
@@ -471,8 +497,13 @@ def get_settings(user_id: int) -> dict:
                 "created_at": user.created_at.isoformat() if user.created_at else None,
             },
             "providers": {
-                "gemini": has_gemini,
-                "sendgrid": bool(os.getenv("SENDGRID_API_KEY") and os.getenv("SENDGRID_FROM_EMAIL")),
+                "gemini": custom_gemini or default_gemini,
+                "deepl": custom_deepl or default_deepl,
+                "custom_gemini": custom_gemini,
+                "custom_deepl": custom_deepl,
+                "default_gemini": default_gemini,
+                "default_deepl": default_deepl,
+                "smtp": is_email_delivery_configured(),
             },
             "quota_usage": SettingsService().get_quota_usage(user_id),
         }
@@ -494,14 +525,63 @@ def save_settings_api_key(user_id: int, request: ApiKeyRequest) -> dict[str, str
             ).first()
             if not membership or membership.project_role not in ("Owner", "Project Manager"):
                 raise HTTPException(status_code=403, detail="Only Owner or Project Manager can configure API keys.")
-        SettingsService().save_api_key(request.project_id, request.provider, request.api_key)
-        return {"message": "API key saved securely."}
+        try:
+            SettingsService().save_api_key(request.project_id, request.provider, request.api_key)
+        except SettingsServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"message": f"Custom {request.provider.upper()} API key saved securely for this project."}
+    finally:
+        db.close()
+
+
+@router.delete("/settings/api-key")
+def reset_settings_api_key(
+    user_id: int,
+    project_id: int,
+    provider: str = "deepl",
+) -> dict[str, str]:
+    db = SessionLocal()
+    try:
+        project = db.query(Project).filter(Project.id == project_id).first()
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        if project.owner_id != user_id:
+            membership = db.query(ProjectMembership).filter(
+                ProjectMembership.project_id == project_id,
+                ProjectMembership.user_id == user_id,
+            ).first()
+            if not membership or membership.project_role not in ("Owner", "Project Manager"):
+                raise HTTPException(status_code=403, detail="Only Owner or Project Manager can reset API keys.")
+        SettingsService().delete_api_key(project_id, provider)
+        return {"message": f"Reverted {provider.upper()} to the system default API key."}
     finally:
         db.close()
 
 
 @router.post("/settings/api-key/test")
 def test_settings_api_key(request: ApiKeyRequest) -> dict[str, str]:
+    provider = request.provider.strip().lower()
+    if provider == "deepl":
+        try:
+            from ai_core.translator import _deepl_client
+
+            client = _deepl_client(request.api_key)
+            if client is None:
+                raise HTTPException(status_code=400, detail="DeepL API key is required.")
+            usage = client.get_usage()
+            if usage.character and usage.character.limit:
+                return {
+                    "message": (
+                        f"DeepL connection successful "
+                        f"({usage.character.count:,} / {usage.character.limit:,} chars used)."
+                    )
+                }
+            return {"message": "DeepL connection successful."}
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"DeepL connection failed: {exc}") from exc
+
     try:
         from ai_core.translator import _gemini_client
 
@@ -509,7 +589,7 @@ def test_settings_api_key(request: ApiKeyRequest) -> dict[str, str]:
         if client is None:
             raise HTTPException(status_code=400, detail="Gemini API key is required.")
         response = client.models.generate_content(
-            model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash"),
+            model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
             contents="Reply with the single word OK.",
         )
         if not (response.text or "").strip():
@@ -522,16 +602,32 @@ def test_settings_api_key(request: ApiKeyRequest) -> dict[str, str]:
 
 
 @router.post("/settings/api-key/test-saved")
-def test_saved_settings_api_key(user_id: int, project_id: int) -> dict[str, str]:
+def test_saved_settings_api_key(
+    user_id: int,
+    project_id: int,
+    provider: str = "gemini",
+) -> dict[str, str]:
+    clean_provider = provider.strip().lower()
+    if clean_provider not in ("gemini", "deepl"):
+        raise HTTPException(status_code=400, detail="Unsupported provider.")
     db = SessionLocal()
     try:
         accessible_ids = _accessible_project_ids(db, user_id)
         if project_id not in accessible_ids:
             raise HTTPException(status_code=404, detail="Project not found")
-        api_key = SettingsService().load_api_key_for_pipeline(project_id)
+        api_key = SettingsService().load_api_key_for_pipeline(project_id, provider=clean_provider)
         if not api_key:
-            raise HTTPException(status_code=400, detail="No saved Gemini API key for this project.")
-        return test_settings_api_key(ApiKeyRequest(project_id=project_id, api_key=api_key))
+            env_var = "DEEPL_API_KEY" if clean_provider == "deepl" else "GEMINI_API_KEY"
+            if _has_real_env_key(env_var):
+                api_key = os.getenv(env_var, "").strip()
+        if not api_key:
+            raise HTTPException(
+                status_code=400,
+                detail=f"No custom or default {clean_provider.upper()} API key configured.",
+            )
+        return test_settings_api_key(
+            ApiKeyRequest(project_id=project_id, provider=clean_provider, api_key=api_key)
+        )
     finally:
         db.close()
 
