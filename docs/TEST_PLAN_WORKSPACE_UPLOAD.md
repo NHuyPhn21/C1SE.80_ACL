@@ -1,4 +1,7 @@
 # KẾ HOẠCH VÀ BÁO CÁO KIỂM THỬ HỆ THỐNG (TEST PLAN & EXECUTION REPORT)
+
+> Tài liệu này ghi nhận đợt kiểm thử ngày 17/11/2026. Kết quả hiện hành và các hạng mục còn mở nằm trong Technical Report 1.2 và Product Backlog 1.2.
+
 ## Dự án: Automated Comic Localization (ACL) — Mã Đồ Án: C1SE.80
 **Phiên bản tài liệu:** 1.0  
 **Người thực hiện (QA / Tester / PO):** Phan Văn Quân  
@@ -146,7 +149,7 @@ Toàn bộ test suite của dự án (Authentication, Team, Queue, Review, Setti
    * Không có xung đột giữa các nhánh phát triển.
    * Logic kiểm soát lỗi và mã HTTP chuẩn RESTful (400, 403, 404, 409, 415, 500) được thực thi nghiêm ngặt cả phía Backend lẫn giao diện Frontend.
 3. **Sẵn sàng báo cáo:**
-   * Tài liệu kiểm thử này và file báo cáo chi tiết đính kèm (`Document/C1SE.80_TestExecution_Workspace_Upload_1.0.docx`) đã sẵn sàng để nộp lên Hội đồng Đồ án Tốt nghiệp (Capstone Committee).
+   * Tệp được dẫn chiếu trong đợt kiểm thử này `Document/C1SE.80_TestExecution_Workspace_Upload_1.0.docx` hiện không có trong bộ hồ sơ rà soát.
 
 ---
 *Biên bản được lập tại Đà Nẵng, ngày 17 tháng 11 năm 2026.*  

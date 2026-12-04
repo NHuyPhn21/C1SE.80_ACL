@@ -63,6 +63,7 @@ def run_full_acl_pipeline(
     progress_callback=None,
     project_id: int | None = None,
     stop_after_ocr: bool = True,
+    page_id: int | None = None,
 ) -> dict:
     """
     Main AI Processing Pipeline:
@@ -97,8 +98,15 @@ def run_full_acl_pipeline(
         if chapter_id is None:
             chapter_id = ensure_default_chapter(db)
 
-        page = db.query(ComicPage).filter(ComicPage.original_path.like(f"%{working_img_path.name}")).first()
-        if not page:
+        page = (
+            db.query(ComicPage).filter(ComicPage.id == page_id).first()
+            if page_id is not None
+            else db.query(ComicPage).filter(ComicPage.original_path.like(f"%{working_img_path.name}")).first()
+        )
+        if page:
+            page.status = "PROCESSING"
+            db.commit()
+        else:
             page = ComicPage(
                 chapter_id=chapter_id,
                 page_number=page_number,
