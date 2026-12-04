@@ -360,6 +360,7 @@ export function ReviewScreen({
   const [notice, setNotice] = useState("");
   const [activeRegionId, setActiveRegionId] = useState<number | null>(null);
   const dragMoved = useRef(false);
+  const reviewImgRef = useRef<HTMLImageElement | null>(null);
   const [error, setError] = useState("");
   const [imageSize, setImageSize] = useState({ width: 0, height: 0 });
   const [deletedBubble, setDeletedBubble] = useState<(Region & { page_id: number }) | null>(null);
@@ -377,7 +378,12 @@ export function ReviewScreen({
     void getProjectChapters(project.id)
       .then((items) => {
         setChapters(items);
-        setChapterId(items[items.length - 1]?.id ?? null);
+        const savedId = Number(sessionStorage.getItem(`acl_active_chapter_${project.id}`) || 0);
+        const preferred =
+          items.find((item) => item.id === savedId) ??
+          [...items].reverse().find((item) => item.pages && item.pages.length > 0) ??
+          items[items.length - 1];
+        setChapterId(preferred?.id ?? null);
       })
       .catch((requestError) =>
         setError(requestError instanceof Error ? requestError.message : "Unable to load chapters."),
@@ -389,6 +395,7 @@ export function ReviewScreen({
       setLoading(false);
       return;
     }
+    sessionStorage.setItem(`acl_active_chapter_${project.id}`, String(chapterId));
     setLoading(true);
     void getChapter(chapterId)
       .then(setChapter)
@@ -396,14 +403,19 @@ export function ReviewScreen({
         setError(requestError instanceof Error ? requestError.message : "Unable to load page."),
       )
       .finally(() => setLoading(false));
-  }, [chapterId]);
+  }, [chapterId, project.id]);
 
   const page = chapter?.pages[pageIndex] ?? null;
   const imageUrl = page?.original_url ?? null;
 
   useEffect(() => {
-    setImageSize({ width: 0, height: 0 });
-  }, [imageUrl]);
+    const el = reviewImgRef.current;
+    if (el && el.complete && el.naturalWidth > 0) {
+      setImageSize({ width: el.naturalWidth, height: el.naturalHeight });
+    } else {
+      setImageSize({ width: 0, height: 0 });
+    }
+  }, [imageUrl, loading, page?.id]);
 
   useEffect(() => {
     setNotice("");
@@ -544,8 +556,9 @@ export function ReviewScreen({
 
   const addBubble = async (coordinates: [number, number, number, number]) => {
     if (!page) return;
+    setNotice("Extracting Japanese text from drawn bubble...");
     try {
-      const region = await createBubble(page.id, coordinates);
+      const region = await createBubble(page.id, coordinates, "", true);
       setChapter((current) =>
         current
           ? {
@@ -556,25 +569,47 @@ export function ReviewScreen({
             }
           : current,
       );
+      setActiveRegionId(region.id);
+      setNotice(
+        region.original_text
+          ? `Added Bubble #${region.id} with auto-detected OCR.`
+          : `Added Bubble #${region.id} — enter text on the right panel.`,
+      );
+      window.setTimeout(() => {
+        const field = document.getElementById(`ocr-region-${region.id}`) as HTMLTextAreaElement | null;
+        field?.scrollIntoView({ behavior: "smooth", block: "center" });
+        field?.focus({ preventScroll: true });
+      }, 60);
     } catch (requestError) {
+      setNotice("");
       setError(requestError instanceof Error ? requestError.message : "Unable to add bubble.");
     }
   };
 
-  const getDrawPoint = (event: PointerEvent<HTMLDivElement>) => {
-    const image = event.currentTarget.querySelector("img");
-    if (!image) return null;
+  const getImagePoint = (event: PointerEvent<HTMLElement>) => {
+    const image =
+      reviewImgRef.current ??
+      event.currentTarget.closest(".review-image-wrap")?.querySelector("img") ??
+      event.currentTarget.querySelector("img");
+    if (!image || !imageSize.width || !imageSize.height) return null;
     const bounds = image.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return null;
     return {
-      x: Math.max(0, Math.min(bounds.width, event.clientX - bounds.left)),
-      y: Math.max(0, Math.min(bounds.height, event.clientY - bounds.top)),
+      x: Math.max(
+        0,
+        Math.min(imageSize.width, ((event.clientX - bounds.left) * imageSize.width) / bounds.width),
+      ),
+      y: Math.max(
+        0,
+        Math.min(imageSize.height, ((event.clientY - bounds.top) * imageSize.height) / bounds.height),
+      ),
     };
   };
 
   const handleDrawStart = (event: PointerEvent<HTMLDivElement>) => {
     if (!drawMode || event.button !== 0 || !imageSize.width || !imageSize.height) return;
     event.preventDefault();
-    const point = getDrawPoint(event);
+    const point = getImagePoint(event);
     if (!point) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     setDrawStart(point);
@@ -584,7 +619,7 @@ export function ReviewScreen({
   const handleDrawMove = (event: PointerEvent<HTMLDivElement>) => {
     if (!drawStart) return;
     event.preventDefault();
-    const point = getDrawPoint(event);
+    const point = getImagePoint(event);
     if (!point) return;
     setDrawBox({
       x: Math.min(drawStart.x, point.x),
@@ -597,34 +632,17 @@ export function ReviewScreen({
   const handleDrawEnd = async (event: PointerEvent<HTMLDivElement>) => {
     if (!drawStart) return;
     event.preventDefault();
-    const point = getDrawPoint(event);
-    const image = event.currentTarget.querySelector("img");
-    const bounds = image?.getBoundingClientRect();
+    const point = getImagePoint(event);
     setDrawStart(null);
     setDrawBox(null);
-    if (!point || !bounds || point.x - drawStart.x === 0 || point.y - drawStart.y === 0) return;
-    const x1 = Math.round((Math.min(drawStart.x, point.x) * imageSize.width) / bounds.width);
-    const y1 = Math.round((Math.min(drawStart.y, point.y) * imageSize.height) / bounds.height);
-    const x2 = Math.round((Math.max(drawStart.x, point.x) * imageSize.width) / bounds.width);
-    const y2 = Math.round((Math.max(drawStart.y, point.y) * imageSize.height) / bounds.height);
+    if (!point) return;
+    const x1 = Math.round(Math.min(drawStart.x, point.x));
+    const y1 = Math.round(Math.min(drawStart.y, point.y));
+    const x2 = Math.round(Math.max(drawStart.x, point.x));
+    const y2 = Math.round(Math.max(drawStart.y, point.y));
+    if (x2 - x1 < 8 || y2 - y1 < 8) return;
     setDrawMode(false);
     await addBubble([x1, y1, x2, y2]);
-  };
-
-  const getImagePoint = (event: PointerEvent<HTMLElement>) => {
-    const image = event.currentTarget.closest(".review-image-wrap")?.querySelector("img");
-    if (!image) return null;
-    const bounds = image.getBoundingClientRect();
-    return {
-      x: Math.max(
-        0,
-        Math.min(imageSize.width, ((event.clientX - bounds.left) * imageSize.width) / bounds.width),
-      ),
-      y: Math.max(
-        0,
-        Math.min(imageSize.height, ((event.clientY - bounds.top) * imageSize.height) / bounds.height),
-      ),
-    };
   };
 
   const updateLocalBbox = (regionId: number, bbox: Region["bbox"]) => {
@@ -877,6 +895,7 @@ export function ReviewScreen({
                   }}
                 >
                   <img
+                    ref={reviewImgRef}
                     draggable={false}
                     style={{ pointerEvents: drawMode ? "none" : "auto" }}
                     src={`${API_ORIGIN}${page.original_url}`}
@@ -915,14 +934,14 @@ export function ReviewScreen({
                         </div>
                       );
                     })}
-                  {drawBox && (
+                  {drawBox && imageSize.width > 0 && imageSize.height > 0 && (
                     <div
                       className="draw-bubble-preview"
                       style={{
-                        left: `${drawBox.x / (imageSize.width / 100)}%`,
-                        top: `${drawBox.y / (imageSize.height / 100)}%`,
-                        width: `${drawBox.width / (imageSize.width / 100)}%`,
-                        height: `${drawBox.height / (imageSize.height / 100)}%`,
+                        left: `${(drawBox.x / imageSize.width) * 100}%`,
+                        top: `${(drawBox.y / imageSize.height) * 100}%`,
+                        width: `${(drawBox.width / imageSize.width) * 100}%`,
+                        height: `${(drawBox.height / imageSize.height) * 100}%`,
                       }}
                     />
                   )}
@@ -1020,12 +1039,19 @@ export function TypesettingScreen({
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [imageSize, setImageSize] = useState({ width: 0, height: 0 });
+  const [renderVersion, setRenderVersion] = useState(() => Date.now());
+  const typesetImgRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
     void getProjectChapters(project.id)
       .then((items) => {
         setChapters(items);
-        setChapterId(items[items.length - 1]?.id ?? null);
+        const savedId = Number(sessionStorage.getItem(`acl_active_chapter_${project.id}`) || 0);
+        const preferred =
+          items.find((item) => item.id === savedId) ??
+          [...items].reverse().find((item) => item.pages && item.pages.length > 0) ??
+          items[items.length - 1];
+        setChapterId(preferred?.id ?? null);
       })
       .catch((requestError) =>
         setError(requestError instanceof Error ? requestError.message : "Unable to load chapters."),
@@ -1037,6 +1063,7 @@ export function TypesettingScreen({
       setLoading(false);
       return;
     }
+    sessionStorage.setItem(`acl_active_chapter_${project.id}`, String(chapterId));
     setLoading(true);
     void getChapter(chapterId)
       .then((loaded) => {
@@ -1047,7 +1074,7 @@ export function TypesettingScreen({
         setError(requestError instanceof Error ? requestError.message : "Unable to load chapter."),
       )
       .finally(() => setLoading(false));
-  }, [chapterId]);
+  }, [chapterId, project.id]);
 
   const page = chapter?.pages[pageIndex] ?? null;
   const selectedRegion =
@@ -1090,6 +1117,7 @@ export function TypesettingScreen({
             }
           : current,
       );
+      setRenderVersion(Date.now());
       setMessage("Translation saved and page re-rendered.");
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Unable to re-render page.");
@@ -1098,15 +1126,23 @@ export function TypesettingScreen({
     }
   };
 
-  const imageUrl = page
+  const baseImageUrl = page
     ? compareOriginal
       ? page.original_url
       : page.rendered_url ?? page.clean_url ?? page.original_url
     : null;
+  const imageUrl = baseImageUrl
+    ? `${baseImageUrl}${!compareOriginal && page?.rendered_url ? `?v=${renderVersion}` : ""}`
+    : null;
 
   useEffect(() => {
-    setImageSize({ width: 0, height: 0 });
-  }, [imageUrl]);
+    const el = typesetImgRef.current;
+    if (el && el.complete && el.naturalWidth > 0) {
+      setImageSize({ width: el.naturalWidth, height: el.naturalHeight });
+    } else {
+      setImageSize({ width: 0, height: 0 });
+    }
+  }, [imageUrl, loading, page?.id]);
 
   return (
     <AppLayout
@@ -1195,6 +1231,7 @@ export function TypesettingScreen({
                 {imageUrl ? (
                   <div className="typesetting-image-wrap">
                     <img
+                      ref={typesetImgRef}
                       src={`${API_ORIGIN}${imageUrl}`}
                       alt={`Page ${page.page_number}`}
                       onLoad={(event) =>
@@ -1333,7 +1370,10 @@ export function QueueScreen({
   onLogout: () => void;
 }) {
   const [queue, setQueue] = useState<QueueSnapshot | null>(null);
-  const [chapterId, setChapterId] = useState<number | null>(null);
+  const [chapterId, setChapterId] = useState<number | null>(() => {
+    const saved = Number(sessionStorage.getItem(`acl_active_chapter_${project.id}`) || 0);
+    return saved > 0 ? saved : null;
+  });
   const [streamState, setStreamState] = useState<"connecting" | "live" | "done" | "polling">(
     "connecting",
   );
@@ -1342,7 +1382,8 @@ export function QueueScreen({
   const [error, setError] = useState("");
 
   useEffect(() => {
-    setChapterId(null);
+    const saved = Number(sessionStorage.getItem(`acl_active_chapter_${project.id}`) || 0);
+    setChapterId(saved > 0 ? saved : null);
     setLoading(true);
   }, [project.id]);
 
@@ -1350,7 +1391,12 @@ export function QueueScreen({
     try {
       const snapshot = await getProjectQueue(project.id, chapterId);
       setQueue(snapshot);
-      if (chapterId === null && snapshot.chapter_id) setChapterId(snapshot.chapter_id);
+      if (chapterId === null && snapshot.chapter_id) {
+        setChapterId(snapshot.chapter_id);
+        sessionStorage.setItem(`acl_active_chapter_${project.id}`, String(snapshot.chapter_id));
+      } else if (chapterId !== null) {
+        sessionStorage.setItem(`acl_active_chapter_${project.id}`, String(chapterId));
+      }
       setError("");
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Unable to load queue.");
@@ -1699,32 +1745,91 @@ export function ChapterScreen({
       .catch(() => setChapters([]));
   }, [project.id]);
   const [files, setFiles] = useState<File[]>([]);
+  const [dragActive, setDragActive] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const pasteCounterRef = useRef(1);
 
   const MAX_BATCH_PAGES = 50;
   const MAX_BATCH_BYTES = 100 * 1024 * 1024; // 100MB
 
+  const appendImageFiles = (incoming: File[], sourceLabel?: string) => {
+    if (!incoming.length) return;
+    setError("");
+    const valid = incoming.filter(
+      (file) =>
+        /\.(jpe?g|png|webp)$/i.test(file.name) ||
+        /^image\/(jpeg|png|webp)$/i.test(file.type),
+    );
+    if (valid.length !== incoming.length) {
+      setError("Only JPG, JPEG, PNG and WEBP images are supported.");
+    }
+    if (!valid.length) return;
+
+    setFiles((prev) => {
+      const combined = [...prev, ...valid];
+      if (combined.length > MAX_BATCH_PAGES) {
+        setError(
+          `Cannot exceed ${MAX_BATCH_PAGES} pages per chapter batch (selected: ${combined.length} files).`,
+        );
+        return prev;
+      }
+      const totalBytes = combined.reduce((sum, item) => sum + item.size, 0);
+      if (totalBytes > MAX_BATCH_BYTES) {
+        setError(
+          `Total batch size exceeds 100MB limit (${(totalBytes / 1024 / 1024).toFixed(1)} MB).`,
+        );
+        return prev;
+      }
+      if (sourceLabel) {
+        setMessage(sourceLabel);
+      }
+      return combined;
+    });
+  };
+
   const selectFiles = (selected: FileList | null) => {
     if (!selected) return;
-    setError("");
-    const valid = Array.from(selected).filter((file) => /\.(jpe?g|png|webp)$/i.test(file.name));
-    if (valid.length !== selected.length) {
-      setError("Only JPG, JPEG, PNG and WEBP files are supported.");
-    }
-    const combined = [...files, ...valid];
-    if (combined.length > MAX_BATCH_PAGES) {
-      setError(`Cannot exceed ${MAX_BATCH_PAGES} pages per chapter batch (selected: ${combined.length} files).`);
-      return;
-    }
-    const totalBytes = combined.reduce((sum, item) => sum + item.size, 0);
-    if (totalBytes > MAX_BATCH_BYTES) {
-      setError(`Total batch size exceeds 100MB limit (${(totalBytes / 1024 / 1024).toFixed(1)} MB).`);
-      return;
-    }
-    setFiles(combined);
+    appendImageFiles(Array.from(selected));
   };
+
+  useEffect(() => {
+    const handleWindowPaste = (event: ClipboardEvent) => {
+      if (busy) return;
+      const items = event.clipboardData?.items;
+      if (!items) return;
+      const pastedImages: File[] = [];
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const blob = item.getAsFile();
+          if (blob) {
+            const ext =
+              item.type === "image/jpeg"
+                ? "jpg"
+                : item.type === "image/webp"
+                  ? "webp"
+                  : "png";
+            const idx = String(pasteCounterRef.current++).padStart(2, "0");
+            const namedFile = new File([blob], `screenshot_${idx}.${ext}`, {
+              type: blob.type || `image/${ext}`,
+            });
+            pastedImages.push(namedFile);
+          }
+        }
+      }
+      if (pastedImages.length > 0) {
+        event.preventDefault();
+        appendImageFiles(
+          pastedImages,
+          `✓ Pasted ${pastedImages.length} screenshot${pastedImages.length > 1 ? "s" : ""} from clipboard!`,
+        );
+      }
+    };
+    window.addEventListener("paste", handleWindowPaste);
+    return () => window.removeEventListener("paste", handleWindowPaste);
+  }, [busy]);
 
   const removeFile = (indexToRemove: number) => {
     setFiles((current) => current.filter((_, idx) => idx !== indexToRemove));
@@ -1754,13 +1859,18 @@ export function ChapterScreen({
         setSelectedId(nextChapter.id);
         setNewName("");
       }
-      setFiles([]);
-      onNavigate("queue");
-      for (const file of pendingFiles) {
-        await uploadPage(file, nextChapter.id);
+      for (let i = 0; i < pendingFiles.length; i += 1) {
+        setMessage(`Uploading page ${i + 1} / ${pendingFiles.length}...`);
+        await uploadPage(pendingFiles[i], nextChapter.id, true);
       }
+      setMessage("Starting asynchronous AI Queue...");
       await startProjectQueue(project.id, nextChapter.id);
+      sessionStorage.setItem(`acl_active_chapter_${project.id}`, String(nextChapter.id));
+      setFiles([]);
+      setMessage("");
+      onNavigate("queue");
     } catch (requestError) {
+      setMessage("");
       setError(
         requestError instanceof Error ? requestError.message : "Upload or pipeline start failed.",
       );
@@ -1872,10 +1982,29 @@ export function ChapterScreen({
           )}
         </div>
 
-        <label className="dropzone">
+        <label
+          className={`dropzone ${dragActive ? "drag-active" : ""}`}
+          onDragOver={(event) => {
+            event.preventDefault();
+            if (!dragActive) setDragActive(true);
+          }}
+          onDragLeave={(event) => {
+            event.preventDefault();
+            setDragActive(false);
+          }}
+          onDrop={(event) => {
+            event.preventDefault();
+            setDragActive(false);
+            if (!busy && event.dataTransfer?.files?.length) {
+              appendImageFiles(Array.from(event.dataTransfer.files), "✓ Dropped image files ready!");
+            }
+          }}
+        >
           <span className="upload-cloud">☁</span>
-          <strong>Drag &amp; drop comic pages here</strong>
-          <small>Accepts JPG, PNG batches up to 50 pages • 100MB per chapter</small>
+          <strong>Drag &amp; drop comic pages, or press Ctrl + V to paste screenshots</strong>
+          <small>
+            Supports full pages, single pages &amp; cropped snippets (JPG, PNG, WEBP • up to 50 pages / 100MB)
+          </small>
           <span className="browse-button">Browse Files from Computer</span>
           <input
             type="file"

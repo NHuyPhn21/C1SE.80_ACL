@@ -38,7 +38,7 @@ flowchart LR
     F1["[filter]\nYOLOv8 Detector"]
     F2["[filter]\nMangaOCR Engine"]
     F3["[filter]\nTranslation Client\n(DeepL / Gemini + Glossary)"]
-    F4["[filter]\nLaMa Inpainter"]
+    F4["[filter]\nOpenCV Telea Inpainter"]
     F5["[filter]\nSafe-Zone Typesetter"]
 
     DB[("Relational DB\n(SQLite / PostgreSQL - 12 Tables)")]
@@ -79,7 +79,7 @@ flowchart TB
         SPA["React 19 SPA Container\nTechnology: TypeScript, Vite 6"]
         API["FastAPI Backend Container\nTechnology: Python, FastAPI, SSE"]
         Orch["Task Queue & SMTP Mailer Container\nTechnology: ThreadPoolExecutor, smtplib"]
-        Engine["AI Pipeline Engine Container\nTechnology: YOLOv8, MangaOCR, LaMa, Pillow"]
+        Engine["AI Pipeline Engine Container\nTechnology: YOLOv8, MangaOCR, OpenCV Telea, Pillow"]
         DB[("Relational Database\nSQLite / PostgreSQL (12 Tables)")]
         FS[("File Storage\ndata/raw, cleaned, rendered, exports")]
     end
@@ -144,7 +144,7 @@ flowchart TB
     subgraph Phase2["Phase 2: Localization, Restoration & Typesetting"]
         S4["4. Custom Glossary & Fernet Key Loader\n(System Default or Custom Project Key)"]
         S5["5. Translation Adapter\n(Primary DeepL API + Gemini LLM Fallback)"]
-        S6["6. LaMa Image Inpainting\n(Morphological Text Mask Removal)"]
+        S6["6. OpenCV Telea Inpainting\n(Morphological Text Mask Removal)"]
         S7["7. Safe-Zone Typesetting Engine\n(Pillow Interior Fit & Anti-Overlap)"]
         S8["8. Manifest ZIP Exporter\n(Images + RELEASE_MANIFEST.txt)"]
     end
@@ -315,7 +315,7 @@ flowchart LR
 
     subgraph AppServer["Application Server (Local GPU / CPU Machine)"]
         Uvicorn["Uvicorn + FastAPI Server\n(REST Router, Static SPA & SSE Stream)"]
-        Worker["Background ThreadPool & AI Engine\n(YOLOv8, MangaOCR, LaMa, Pillow)"]
+        Worker["Background ThreadPool & AI Engine\n(YOLOv8, MangaOCR, OpenCV Telea, Pillow)"]
         DB[("SQLite (acl.db) /\nPostgreSQL")]
         Storage[("Local Disk Storage\n(data/raw, clean, rendered, ZIP)")]
     end
@@ -647,7 +647,7 @@ sequenceDiagram
     participant SPA as React 19 SPA
     participant API as FastAPI Server
     participant WK as Queue Worker
-    participant AI as YOLOv8 + MangaOCR + DeepL/Gemini + LaMa
+    participant AI as YOLOv8 + MangaOCR + DeepL/Gemini + OpenCV Telea
     participant DB as SQLite / PostgreSQL
 
     User->>SPA: Select Chapter & Upload Pages (JPG/PNG/WEBP)
@@ -671,7 +671,7 @@ sequenceDiagram
     User->>SPA: Open Review Studio (Edit BBox/OCR, Save Draft or Approve)
     SPA->>API: POST /api/translate
     API->>DB: Check Quota + Load Custom Glossary & Fernet API Key
-    API->>AI: Batch Translate (Gemini) -> LaMa Inpaint -> Safe-Zone Typeset
+    API->>AI: Translate with DeepL or Gemini fallback -> Telea cleanup -> Pillow typesetting
     AI-->>DB: Update ComicPage (COMPLETED) & QueueTask (100%)
     API-->>SPA: Return Localized Page
 
@@ -703,7 +703,7 @@ stateDiagram-v2
     REVIEW_DRAFT --> TRANSLATED : POST /api/translate (LLM Done)
     NEEDS_REVIEW --> TRANSLATED : POST /api/translate (LLM Done)
 
-    TRANSLATED --> COMPLETED : LaMa Inpainting + Safe-Zone Typeset Done
+    TRANSLATED --> COMPLETED : Telea Cleanup + Pillow Typesetting Done
     TRANSLATED --> FAILED : API Quota 429 / Rendering Error
 
     COMPLETED --> COMPLETED : Re-render in Typesetting Studio (/typeset)

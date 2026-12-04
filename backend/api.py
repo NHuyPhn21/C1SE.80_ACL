@@ -1126,6 +1126,7 @@ def export_project_queue(project_id: int, chapter_id: int | None = None):
 async def upload_page(
     file: UploadFile = File(...),
     chapter_id: int | None = None,
+    defer_ocr: bool = False,
 ) -> dict:
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in {".jpg", ".jpeg", ".png", ".webp"}:
@@ -1133,6 +1134,26 @@ async def upload_page(
 
     target = UPLOADS_DIR / f"{uuid.uuid4().hex}{suffix}"
     target.write_bytes(await file.read())
+
+    # Tự động phóng nét (Lanczos + UnsharpMask) nếu người dùng dán ảnh chụp màn hình / cắt đoạn nhỏ (< 1200px)
+    try:
+        from PIL import Image, ImageFilter
+
+        with Image.open(target) as probe:
+            w_orig, h_orig = probe.size
+            if min(w_orig, h_orig) >= 40 and max(w_orig, h_orig) < 1200:
+                scale = min(2.4, 1280.0 / float(max(w_orig, h_orig)))
+                if scale >= 1.15:
+                    new_size = (int(round(w_orig * scale)), int(round(h_orig * scale)))
+                    upscaled = (
+                        probe.convert("RGB")
+                        .resize(new_size, Image.Resampling.LANCZOS)
+                        .filter(ImageFilter.UnsharpMask(radius=1.0, percent=80, threshold=3))
+                    )
+                    save_kwargs = {"quality": 95} if suffix in {".jpg", ".jpeg", ".webp"} else {}
+                    upscaled.save(target, **save_kwargs)
+    except Exception:
+        pass
 
     db = SessionLocal()
     try:
@@ -1148,11 +1169,14 @@ async def upload_page(
             chapter_id=chapter.id,
             page_number=max_page_num + 1,
             original_path=relative_path,
-            status="PROCESSING",
+            status="PENDING" if defer_ocr else "PROCESSING",
         )
         db.add(page)
         db.commit()
         db.refresh(page)
+
+        if defer_ocr:
+            return _serialize_page(page)
 
         from ai_core.text_extractor import extract_manga_text
 
@@ -1362,7 +1386,11 @@ def update_bubble(region_id: int, request: BubbleUpdateRequest) -> dict:
 
 
 @router.post("/pages/{page_id}/bubbles")
-def create_bubble(page_id: int, request: BubbleCreateRequest) -> dict:
+def create_bubble(
+    page_id: int,
+    request: BubbleCreateRequest,
+    auto_ocr: bool = False,
+) -> dict:
     db = SessionLocal()
     try:
         page = db.query(ComicPage).filter(ComicPage.id == page_id).first()
@@ -1371,10 +1399,28 @@ def create_bubble(page_id: int, request: BubbleCreateRequest) -> dict:
         x1, y1, x2, y2 = request.bbox
         if x2 <= x1 or y2 <= y1:
             raise HTTPException(status_code=422, detail="Bubble coordinates are invalid")
+        ocr_text = request.original_text.strip()
+        if auto_ocr and not ocr_text and page.original_path:
+            image_path = Path(resolve_project_path(page.original_path))
+            if image_path.is_file():
+                try:
+                    from PIL import Image
+                    from ai_core.text_extractor import get_ai_models
+
+                    _, mocr = get_ai_models()
+                    with Image.open(image_path) as raw_img:
+                        rgb_img = raw_img.convert("RGB")
+                        cx1 = max(0, min(rgb_img.width - 1, int(x1)))
+                        cy1 = max(0, min(rgb_img.height - 1, int(y1)))
+                        cx2 = max(cx1 + 1, min(rgb_img.width, int(x2)))
+                        cy2 = max(cy1 + 1, min(rgb_img.height, int(y2)))
+                        ocr_text = mocr(rgb_img.crop((cx1, cy1, cx2, cy2))).strip()
+                except Exception:
+                    ocr_text = ""
         region = TextRegion(
             page_id=page_id,
             bbox_json=json.dumps([x1, y1, x2, y2]),
-            original_text=request.original_text.strip(),
+            original_text=ocr_text,
             translated_text="",
         )
         db.add(region)

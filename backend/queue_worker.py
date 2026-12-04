@@ -69,7 +69,7 @@ def _run_pipeline_task(task_id: int, chapter_id: int) -> None:
     failed = False
     awaiting_review = False
 
-    for index, (_, input_path, page_number) in enumerate(page_inputs):
+    for index, (page_id, input_path, page_number) in enumerate(page_inputs):
         base_progress = index * 100 // len(page_inputs)
 
         def report(progress: int, step: str) -> None:
@@ -88,6 +88,7 @@ def _run_pipeline_task(task_id: int, chapter_id: int) -> None:
             page_number=page_number,
             progress_callback=report,
             project_id=project_id,
+            page_id=page_id,
         )
         if result.get("status") == "awaiting_review":
             awaiting_review = True
