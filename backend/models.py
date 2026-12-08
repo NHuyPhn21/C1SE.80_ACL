@@ -1,4 +1,15 @@
-from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Boolean, Float, Text
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
@@ -11,13 +22,13 @@ from backend.database import Base
 
 class User(Base):
     __tablename__ = 'users'
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
     username = Column(String(256), nullable=False)
-    email = Column(String(256), nullable=False)
+    email = Column(String(256), nullable=False, unique=True, index=True)
     password_hash = Column(Text, nullable=False)
     role = Column(String(50), nullable=False, default='USER')
-    created_at = Column(DateTime, default=func.now())
+    created_at = Column(DateTime, default=func.now(), nullable=False)
 
     # Quan hệ (Relationships) - Thêm cascade để dọn dẹp dữ liệu khi User bị xóa
     projects_owned = relationship("Project", back_populates="owner", cascade="all, delete-orphan")
@@ -39,52 +50,63 @@ class PasswordResetToken(Base):
 
     user = relationship("User", back_populates="password_reset_tokens")
 
+
 class Project(Base):
     __tablename__ = 'projects'
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
-    owner_id = Column(Integer, ForeignKey('users.id'), nullable=False)
+    owner_id = Column(Integer, ForeignKey('users.id'), nullable=False, index=True)
     title = Column(String(256), nullable=False)
     description = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=func.now())
+    created_at = Column(DateTime, default=func.now(), nullable=False)
 
     owner = relationship("User", back_populates="projects_owned")
     memberships = relationship("ProjectMembership", back_populates="project", cascade="all, delete-orphan")
     api_keys = relationship("ApiKeyConfig", back_populates="project", cascade="all, delete-orphan")
     glossaries = relationship("CustomGlossary", back_populates="project", cascade="all, delete-orphan")
     chapters = relationship("Chapter", back_populates="project", cascade="all, delete-orphan")
+    api_usages = relationship("ApiUsage", back_populates="project", cascade="all, delete-orphan")
+
 
 class ProjectMembership(Base):
     __tablename__ = 'project_memberships'
-    
+    __table_args__ = (
+        UniqueConstraint('project_id', 'user_id', name='uq_project_membership_project_user'),
+    )
+
     id = Column(Integer, primary_key=True, autoincrement=True)
-    project_id = Column(Integer, ForeignKey('projects.id'), nullable=False)
-    user_id = Column(Integer, ForeignKey('users.id'), nullable=False)
-    project_role = Column(String(50), nullable=False) 
-    joined_at = Column(DateTime, default=func.now())
+    project_id = Column(Integer, ForeignKey('projects.id'), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey('users.id'), nullable=False, index=True)
+    project_role = Column(String(50), nullable=False)
+    joined_at = Column(DateTime, default=func.now(), nullable=False)
 
     project = relationship("Project", back_populates="memberships")
     user = relationship("User", back_populates="memberships")
 
+
 class ApiKeyConfig(Base):
     __tablename__ = 'api_key_configs'
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
-    project_id = Column(Integer, ForeignKey('projects.id'), nullable=False)
-    provider = Column(String(100), nullable=False) 
+    project_id = Column(Integer, ForeignKey('projects.id'), nullable=False, index=True)
+    provider = Column(String(100), nullable=False)
     encrypted_key = Column(Text, nullable=False)
     is_active = Column(Boolean, nullable=False, default=True)
 
     project = relationship("Project", back_populates="api_keys")
 
+
 class CustomGlossary(Base):
     __tablename__ = 'custom_glossaries'
-    
+    __table_args__ = (
+        UniqueConstraint('project_id', 'source_term', name='uq_glossary_project_source'),
+    )
+
     id = Column(Integer, primary_key=True, autoincrement=True)
-    project_id = Column(Integer, ForeignKey('projects.id'), nullable=False)
+    project_id = Column(Integer, ForeignKey('projects.id'), nullable=False, index=True)
     source_term = Column(String(256), nullable=False)
     target_term = Column(String(256), nullable=False)
-    created_at = Column(DateTime, default=func.now())
+    created_at = Column(DateTime, default=func.now(), nullable=False)
 
     project = relationship("Project", back_populates="glossaries")
 
@@ -95,22 +117,23 @@ class CustomGlossary(Base):
 
 class Chapter(Base):
     __tablename__ = 'chapters'
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
-    project_id = Column(Integer, ForeignKey('projects.id'), nullable=False)
+    project_id = Column(Integer, ForeignKey('projects.id'), nullable=False, index=True)
     chapter_number = Column(Integer, nullable=False)
     chapter_name = Column(String(256), nullable=True)
-    created_at = Column(DateTime, default=func.now())
+    created_at = Column(DateTime, default=func.now(), nullable=False)
 
     project = relationship("Project", back_populates="chapters")
     pages = relationship("ComicPage", back_populates="chapter", cascade="all, delete-orphan")
     queue_tasks = relationship("QueueTask", back_populates="chapter", cascade="all, delete-orphan")
 
+
 class ComicPage(Base):
     __tablename__ = 'comic_pages'
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
-    chapter_id = Column(Integer, ForeignKey('chapters.id'), nullable=False)
+    chapter_id = Column(Integer, ForeignKey('chapters.id'), nullable=False, index=True)
     page_number = Column(Integer, nullable=False)
     original_path = Column(String(500), nullable=False)
     clean_path = Column(String(500), nullable=True)
@@ -120,24 +143,32 @@ class ComicPage(Base):
     chapter = relationship("Chapter", back_populates="pages")
     text_regions = relationship("TextRegion", back_populates="page", cascade="all, delete-orphan")
 
+
 class QueueTask(Base):
     __tablename__ = 'queue_tasks'
-    
+    __table_args__ = (
+        CheckConstraint(
+            'progress_percent >= 0 AND progress_percent <= 100',
+            name='ck_queue_tasks_progress_range',
+        ),
+    )
+
     id = Column(Integer, primary_key=True, autoincrement=True)
-    chapter_id = Column(Integer, ForeignKey('chapters.id'), nullable=False)
+    chapter_id = Column(Integer, ForeignKey('chapters.id'), nullable=False, index=True)
     status = Column(String(50), nullable=False, default='QUEUED')
     progress_percent = Column(Integer, nullable=False, default=0)
-    created_at = Column(DateTime, default=func.now())
-    updated_at = Column(DateTime, default=func.now(), onupdate=func.now())
+    created_at = Column(DateTime, default=func.now(), nullable=False)
+    updated_at = Column(DateTime, default=func.now(), onupdate=func.now(), nullable=False)
 
     chapter = relationship("Chapter", back_populates="queue_tasks")
     logs = relationship("SystemLog", back_populates="task", cascade="all, delete-orphan")
 
+
 class TextRegion(Base):
     __tablename__ = 'text_regions'
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
-    page_id = Column(Integer, ForeignKey('comic_pages.id'), nullable=False)
+    page_id = Column(Integer, ForeignKey('comic_pages.id'), nullable=False, index=True)
     bbox_json = Column(String(500), nullable=False)
     original_text = Column(Text, nullable=True)
     translated_text = Column(Text, nullable=True)
@@ -147,13 +178,30 @@ class TextRegion(Base):
 
     page = relationship("ComicPage", back_populates="text_regions")
 
+
 class SystemLog(Base):
     __tablename__ = 'system_logs'
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
-    task_id = Column(Integer, ForeignKey('queue_tasks.id'), nullable=False)
+    task_id = Column(Integer, ForeignKey('queue_tasks.id'), nullable=False, index=True)
     level = Column(String(50), nullable=False)
     message = Column(Text, nullable=False)
-    timestamp = Column(DateTime, default=func.now())
+    timestamp = Column(DateTime, default=func.now(), nullable=False)
 
     task = relationship("QueueTask", back_populates="logs")
+
+
+class ApiUsage(Base):
+    __tablename__ = "api_usage"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    project_id = Column(
+        Integer,
+        ForeignKey("projects.id"),
+        nullable=False,
+        index=True,
+    )
+    action = Column(String(50), nullable=False)
+    created_at = Column(DateTime, default=func.now(), nullable=False)
+
+    project = relationship("Project", back_populates="api_usages")
