@@ -2001,7 +2001,7 @@ export function ChapterScreen({
           }}
         >
           <span className="upload-cloud">☁</span>
-          <strong>Drag &amp; drop comic pages, or press Ctrl + V to paste screenshots</strong>
+          <strong>Drag &amp; drop comic pages</strong>
           <small>
             Supports full pages, single pages &amp; cropped snippets (JPG, PNG, WEBP • up to 50 pages / 100MB)
           </small>

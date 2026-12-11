@@ -33,19 +33,83 @@ def resolve_project_path(file_path: str) -> str:
 
 def _extract_roi_text_mask(roi: np.ndarray) -> np.ndarray:
     """
-    Tách mặt nạ chữ tiếng Nhật chính xác trên cả 2 chế độ:
-    1) Bóng thoại nền trắng khép kín: Lấp lỗ (fill internal holes) của lõi trắng bóng thoại,
-       co biên 2px để bảo vệ tuyệt đối đường viền đen của bóng thoại rồi bắt sạch 100% nét chữ,
-       dấu chấm, furigana, gạch dài 'ー' bên trong.
-    2) Khung dẫn truyện nền xám / screentone / chữ nổi trên nền tranh (như tiếng hát, hồi tưởng):
-       Ước lượng nền cục bộ bằng phép đóng hình thái học (Morphological Closing) để bắt trọn
-       nét chữ tối màu có độ tương phản cục bộ cao mà không ăn vào khung tranh hay lan can.
+    Tách mặt nạ chữ tiếng Nhật triệt để (3 lớp kết hợp) nhưng bảo vệ tuyệt đối viền bóng thoại & nét tranh:
+    1) Tách riêng khung tranh / viền bóng thoại / mảng tóc đi xuyên từ mép ROI vào (structural_art_mask).
+    2) Mọi cụm nét mực nằm tách rời biên (border_touches == 0) trên nền trắng (kể cả chữ cọ dày như ごしごし)
+       hoặc nằm lọt trong lòng bóng thoại trắng khép kín đều được quét sạch cả quầng xám nén JPEG (< 238).
+    3) Trên nền xám screentone / cọ vẽ, dùng phép đóng hình thái học kích thước lớn (tới 55px) để đo tương phản
+       cục bộ và tách sạch chữ mà không ăn vào đường nét kiến trúc.
     """
     roi_h, roi_w = roi.shape[:2]
-    roi_area = roi_w * roi_h
+    roi_area = max(1, roi_w * roi_h)
     combined_mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
 
-    # --- CHẾ ĐỘ 1: LÕI BÓNG THOẠI TRẮNG KHÉP KÍN ---
+    # --- BƯỚC 1: XÁC ĐỊNH ĐƯỜNG VIỀN BÓNG THOẠI, KHUNG TRANH & NÉT VẼ XUYÊN BIÊN CẦN BẢO VỆ ---
+    _, dark_strict = cv2.threshold(roi, 215, 255, cv2.THRESH_BINARY_INV)
+    num_d, labels_d, stats_d, _ = cv2.connectedComponentsWithStats(dark_strict, connectivity=8)
+
+    structural_art = np.zeros_like(dark_strict)
+    detached_white_text = np.zeros_like(dark_strict)
+
+    for idx in range(1, num_d):
+        x, y, w, h, area = stats_d[idx]
+        if area < 2:
+            continue
+
+        border_touches = (
+            int(x <= 1)
+            + int(y <= 1)
+            + int(x + w >= roi_w - 1)
+            + int(y + h >= roi_h - 1)
+        )
+        span_w = w / float(roi_w)
+        span_h = h / float(roi_h)
+        span_max = max(span_w, span_h)
+
+        # Đường viền bóng thoại, khung panel, mái tóc hoặc mảng đen lớn chạm mép khung cắt
+        is_border_or_frame = (
+            (border_touches >= 2 and (span_max > 0.30 or area > roi_area * 0.03))
+            or (border_touches == 1 and (span_max > 0.48 or area > roi_area * 0.06))
+            or (span_w > 0.86 and span_h > 0.86)
+            or (area > roi_area * 0.32)
+        )
+        if is_border_or_frame:
+            structural_art[labels_d == idx] = 255
+            continue
+
+        # Cụm mực nằm hoàn toàn bên trong khung (border_touches == 0) -> kiểm tra nền xung quanh
+        pad = 6
+        py1, py2 = max(0, y - pad), min(roi_h, y + h + pad)
+        px1, px2 = max(0, x - pad), min(roi_w, x + w + pad)
+        patch_roi = roi[py1:py2, px1:px2]
+        patch_dark = dark_strict[py1:py2, px1:px2]
+        bg_ring = patch_roi[patch_dark == 0]
+        comp_vals = roi[y : y + h, x : x + w][labels_d[y : y + h, x : x + w] == idx]
+
+        bg_ref = float(np.percentile(bg_ring, 75)) if bg_ring.size > 0 else float(np.percentile(patch_roi, 85))
+        fg_ref = float(np.percentile(comp_vals, 30)) if comp_vals.size > 0 else 255.0
+
+        # Bắt trọn cả chữ cọ lớn (ごしごし), chữ in đậm, dấu câu nằm trên nền trắng hoặc nền xám sáng
+        if border_touches == 0 and bg_ref >= 218.0 and (bg_ref - fg_ref) >= 35.0:
+            detached_white_text[labels_d == idx] = 255
+        elif bg_ref >= 120.0 and (bg_ref - fg_ref) >= 34.0 and span_max <= 0.76 and border_touches <= 1:
+            detached_white_text[labels_d == idx] = 255
+
+    protected_art = cv2.dilate(structural_art, np.ones((3, 3), np.uint8), iterations=1)
+
+    if np.any(detached_white_text):
+        # Nở rộng 7x7 để gom sạch toàn bộ viền xám khử răng cưa & nhiễu JPEG quanh nét chữ Nhật
+        dilated_detached = cv2.dilate(
+            detached_white_text,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+            iterations=1,
+        )
+        combined_mask = cv2.bitwise_or(
+            combined_mask,
+            cv2.bitwise_and(dilated_detached, cv2.bitwise_not(protected_art)),
+        )
+
+    # --- BƯỚC 2: LÕI BÓNG THOẠI TRẮNG KHÉP KÍN (QUÉT SẠCH 100% CHẤM NHỎ & QUẦNG XÁM < 240) ---
     _, white_bin = cv2.threshold(roi, 222, 255, cv2.THRESH_BINARY)
     num_w, labels_w, stats_w, _ = cv2.connectedComponentsWithStats(white_bin, connectivity=8)
     cx, cy = roi_w // 2, roi_h // 2
@@ -53,13 +117,13 @@ def _extract_roi_text_mask(roi: np.ndarray) -> np.ndarray:
 
     if num_w > 1:
         center_lbl = labels_w[cy, cx]
-        if center_lbl != 0 and stats_w[center_lbl, cv2.CC_STAT_AREA] >= roi_area * 0.18:
+        if center_lbl != 0 and stats_w[center_lbl, cv2.CC_STAT_AREA] >= roi_area * 0.16:
             best_white = center_lbl
         else:
             best_score = 0.0
             for idx in range(1, num_w):
                 area = stats_w[idx, cv2.CC_STAT_AREA]
-                if area < roi_area * 0.16:
+                if area < roi_area * 0.15:
                     continue
                 bx, by, bw, bh, _ = stats_w[idx]
                 dist = np.hypot((bx + bw / 2.0) - cx, (by + bh / 2.0) - cy)
@@ -73,91 +137,94 @@ def _extract_roi_text_mask(roi: np.ndarray) -> np.ndarray:
         contours, _ = cv2.findContours(white_comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         filled_interior = np.zeros_like(white_comp)
         cv2.drawContours(filled_interior, contours, -1, 255, thickness=cv2.FILLED)
+        # Chặn tuyệt đối không bao giờ ăn lẹm qua đường nét đầu nhân vật / trang phục / khung viền (protected_art)!
+        filled_interior = cv2.bitwise_and(filled_interior, cv2.bitwise_not(protected_art))
 
-        # Kiểm tra xem có phải bóng thoại thật sự (không tràn kín cả 4 góc khung lớn)
-        corners_open = (
-            int(white_comp[0, 0] > 0)
-            + int(white_comp[0, roi_w - 1] > 0)
-            + int(white_comp[roi_h - 1, 0] > 0)
-            + int(white_comp[roi_h - 1, roi_w - 1] > 0)
-        )
-        if corners_open <= 2:
-            safe_interior = cv2.erode(
-                filled_interior, np.ones((3, 3), np.uint8), iterations=2
+        safe_interior = cv2.erode(filled_interior, np.ones((3, 3), np.uint8), iterations=1)
+        inner_ink = np.uint8((roi < 238) & (safe_interior > 0)) * 255
+        if np.any(inner_ink):
+            dilated_inner = cv2.dilate(
+                inner_ink,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+                iterations=1,
             )
-            inner_ink = np.uint8((roi < 232) & (safe_interior > 0)) * 255
-            if np.any(inner_ink):
-                dilated_inner = cv2.dilate(
-                    inner_ink,
-                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
-                    iterations=2,
-                )
-                # Không bao giờ cho phép mặt nạ lan ra ngoài lòng trắng của bóng thoại
-                combined_mask = cv2.bitwise_or(
-                    combined_mask, cv2.bitwise_and(dilated_inner, safe_interior)
-                )
+            combined_mask = cv2.bitwise_or(
+                combined_mask,
+                cv2.bitwise_and(
+                    dilated_inner,
+                    cv2.bitwise_and(safe_interior, cv2.bitwise_not(protected_art)),
+                ),
+            )
 
-    # --- CHẾ ĐỘ 2: TƯƠNG PHẢN CỤC BỘ CHO NỀN XÁM / SCREENTONE / CHỮ NỔI ---
-    k_bg = max(13, min(31, int(min(roi_w, roi_h) * 0.22) | 1))
+    # --- BƯỚC 3: HÌNH THÁI HỌC ĐA CỠ CHO NỀN XÁM SCREENTONE / CHỮ CHẠM NHẸ HẠT TRÁM ---
+    k_bg = max(19, min(55, int(min(roi_w, roi_h) * 0.32) | 1))
     if k_bg % 2 == 0:
         k_bg += 1
     kernel_bg = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_bg, k_bg))
     local_bg = cv2.morphologyEx(roi, cv2.MORPH_CLOSE, kernel_bg)
 
     contrast = local_bg.astype(np.int16) - roi.astype(np.int16)
-    ink_candidates = np.uint8(
-        (((contrast >= 30) & (roi < 212) & (local_bg >= 118)) | ((roi < 195) & (local_bg >= 220)))
-    ) * 255
+    ink_candidates = np.uint8((contrast >= 28) & (roi < 218) & (local_bg >= 115)) * 255
+    ink_candidates = cv2.bitwise_and(ink_candidates, cv2.bitwise_not(protected_art))
 
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(ink_candidates, connectivity=8)
-    text_mask = np.zeros_like(ink_candidates)
-    artwork_mask = np.zeros_like(ink_candidates)
-
-    for i in range(1, num_labels):
-        x, y, w, h, area = stats[i]
+    num_c, labels_c, stats_c, _ = cv2.connectedComponentsWithStats(ink_candidates, connectivity=8)
+    tone_text = np.zeros_like(ink_candidates)
+    for idx in range(1, num_c):
+        x, y, w, h, area = stats_c[idx]
         if area < 3:
             continue
-
         border_touches = (
             int(x <= 1)
             + int(y <= 1)
             + int(x + w >= roi_w - 1)
             + int(y + h >= roi_h - 1)
         )
-        span_ratio = max(w / float(roi_w), h / float(roi_h))
-
-        # Đường khung tranh / viền bóng thoại / lan can dài xuyên biên
-        is_structural_line = (
-            (border_touches >= 2 and span_ratio > 0.42)
-            or (border_touches >= 1 and span_ratio > 0.58)
-            or (w > roi_w * 0.82)
-            or (h > roi_h * 0.82)
-            or (area > roi_area * 0.25)
-        )
-        if is_structural_line:
-            artwork_mask[labels == i] = 255
+        span_max = max(w / float(roi_w), h / float(roi_h))
+        if border_touches >= 2 and span_max > 0.38:
             continue
+        if span_max > 0.80 or area > roi_area * 0.25:
+            continue
+        tone_text[labels_c == idx] = 255
 
-        pad = 5
-        py1, py2 = max(0, y - pad), min(roi_h, y + h + pad)
-        px1, px2 = max(0, x - pad), min(roi_w, x + w + pad)
-        patch = roi[py1:py2, px1:px2]
-        comp_pixels = roi[y : y + h, x : x + w][labels[y : y + h, x : x + w] == i]
-        bg_p80 = float(np.percentile(patch, 80)) if patch.size > 0 else 0.0
-        fg_mean = float(np.mean(comp_pixels)) if comp_pixels.size > 0 else 255.0
+    if np.any(tone_text):
+        dilated_tone = cv2.dilate(
+            tone_text,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+            iterations=2,
+        )
+        combined_mask = cv2.bitwise_or(
+            combined_mask,
+            cv2.bitwise_and(dilated_tone, cv2.bitwise_not(protected_art)),
+        )
 
-        # Chấp nhận cả nền trắng (>220) lẫn nền xám screentone (120..220) miễn nét chữ đậm hơn nền rõ rệt
-        if bg_p80 >= 120.0 and (bg_p80 - fg_mean) >= 32.0:
-            text_mask[labels == i] = 255
-        else:
-            artwork_mask[labels == i] = 255
-
-    if np.any(text_mask):
-        kernel_text = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        dilated_text = cv2.dilate(text_mask, kernel_text, iterations=2)
-        protected_artwork = cv2.dilate(artwork_mask, np.ones((3, 3), np.uint8), iterations=1)
-        clean_local_mask = cv2.bitwise_and(dilated_text, cv2.bitwise_not(protected_artwork))
-        combined_mask = cv2.bitwise_or(combined_mask, clean_local_mask)
+    # --- BƯỚC 4: CHỮ TRẮNG / SÁNG MÀU TRÊN NỀN KHUNG ĐEN TUYỀN (INVERTED MONOLOGUE PANEL) ---
+    if float(np.percentile(roi, 45)) <= 35.0:
+        light_ink = np.uint8(roi >= 85) * 255
+        num_l, labels_l, stats_l, _ = cv2.connectedComponentsWithStats(light_ink, connectivity=8)
+        inv_text = np.zeros_like(light_ink)
+        for idx in range(1, num_l):
+            x, y, w, h, area = stats_l[idx]
+            if area < 3:
+                continue
+            border_touches = (
+                int(x <= 1)
+                + int(y <= 1)
+                + int(x + w >= roi_w - 1)
+                + int(y + h >= roi_h - 1)
+            )
+            span_max = max(w / float(roi_w), h / float(roi_h))
+            if border_touches >= 2 and span_max > 0.45:
+                continue
+            if span_max > 0.80 or area > roi_area * 0.25:
+                continue
+            inv_text[labels_l == idx] = 255
+        if np.any(inv_text):
+            dilated_inv = cv2.dilate(
+                inv_text,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
+                iterations=1,
+            )
+            combined_mask = cv2.bitwise_or(combined_mask, dilated_inv)
 
     return combined_mask
 
@@ -214,17 +281,20 @@ def encode_image_to_base64(image_path: str) -> str:
 
 def _apply_adaptive_clean_fill(orig_img: np.ndarray, inpainted_img: np.ndarray, mask_img: np.ndarray) -> np.ndarray:
     """
-    Chỉ tô trắng tinh [255, 255, 255] ở những vùng có nền bóng thoại trắng thật sự (bg >= 236).
-    Với các vùng nền xám screentone / cọ vẽ / bậc thang, giữ nguyên kết quả tái tạo mượt từ Telea/LaMa
-    để không tạo vệt trắng loang lổ trên nền tranh.
+    - Vùng bóng thoại trắng (local_bg >= 232): Tô trắng tinh [255, 255, 255].
+    - Vùng khung đen tuyền chứa chữ trắng (dark_bg <= 32): Tô đen tuyền [0, 0, 0].
+    - Vùng nền xám screentone: Giữ nguyên kết quả tái tạo mượt từ Telea/LaMa.
     """
     orig_gray = cv2.cvtColor(orig_img, cv2.COLOR_BGR2GRAY) if orig_img.ndim == 3 else orig_img
-    kernel_bg = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
+    kernel_bg = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (35, 35))
     local_bg = cv2.morphologyEx(orig_gray, cv2.MORPH_CLOSE, kernel_bg)
+    dark_bg = cv2.morphologyEx(orig_gray, cv2.MORPH_OPEN, kernel_bg)
 
     result = inpainted_img.copy()
-    pure_white_zone = (mask_img > 127) & (local_bg >= 236)
+    pure_white_zone = (mask_img > 100) & (local_bg >= 232)
+    pure_black_zone = (mask_img > 100) & (dark_bg <= 45) & (local_bg < 190)
     result[pure_white_zone] = [255, 255, 255]
+    result[pure_black_zone] = [0, 0, 0]
     return result
 
 
@@ -235,11 +305,7 @@ def run_lama_inpainting(
     use_lama_api: bool = False,
     api_url: str = "http://127.0.0.1:8080/api/v1/inpaint"
 ):
-    """
-    Cơ chế Hybrid Inpainting thích ứng nền (Adaptive Background Inpainting):
-    - Nền bóng thoại trắng: Làm sạch trắng tinh 100% không lem mực.
-    - Nền xám screentone / tranh vẽ: Tái tạo mượt kết cấu nền bằng Telea / LaMa, không để lại vết trắng.
-    """
+    """Cơ chế Hybrid Inpainting thích ứng nền (Adaptive Background Inpainting)."""
     t0 = time.time()
     out_dir_path = BASE_DIR / output_dir
     out_dir_path.mkdir(parents=True, exist_ok=True)
@@ -286,45 +352,43 @@ def run_lama_inpainting(
     return final_output_path
 
 
-def get_bubble_safe_zone(
+def _extract_bubble_playable_mask(
     img_gray_cleaned: np.ndarray,
     x1: int,
     y1: int,
     x2: int,
     y2: int,
-    occupied_mask: np.ndarray = None
-):
+    occupied_mask: np.ndarray | None = None,
+    margin_px: int | None = None,
+) -> tuple[np.ndarray, float, float, bool]:
     """
-    Tìm tâm thị giác và vùng an toàn (Safe-Zone) rộng rãi nhất bên trong bóng thoại để dàn chữ ngang tiếng Việt
-    mà không chạm viền đen và không đè lên bóng thoại kế bên.
+    Trích xuất mặt nạ nhị phân chính xác từng pixel của vùng lòng trắng bóng thoại (đã trừ vùng bị chiếm
+    và lùi biên an toàn margin_px khỏi đường viền đen của bóng thoại / đầu nhân vật nhô vào).
+    Trả về: (playable_mask [raw_h x raw_w], local_cx, local_cy, is_white_bubble).
     """
     raw_w = x2 - x1
     raw_h = y2 - y1
     roi = img_gray_cleaned[y1:y2, x1:x2]
 
-    _, white_mask = cv2.threshold(roi, 228, 255, cv2.THRESH_BINARY)
-
+    _, white_mask = cv2.threshold(roi, 224, 255, cv2.THRESH_BINARY)
     if occupied_mask is not None:
-        occ_roi = occupied_mask[y1:y2, x1:x2]
-        white_mask = cv2.bitwise_and(white_mask, cv2.bitwise_not(occ_roi))
+        white_mask = cv2.bitwise_and(white_mask, cv2.bitwise_not(occupied_mask[y1:y2, x1:x2]))
 
-    kernel = np.ones((3, 3), np.uint8)
-    white_mask = cv2.morphologyEx(white_mask, cv2.MORPH_CLOSE, kernel)
-    white_mask = cv2.erode(white_mask, kernel, iterations=1)
+    white_mask = cv2.morphologyEx(white_mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
 
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(white_mask, connectivity=8)
     best_label = -1
-
     cx_init, cy_init = raw_w // 2, raw_h // 2
+
     if num_labels > 1:
         center_label = labels[cy_init, cx_init]
-        if center_label != 0 and stats[center_label, cv2.CC_STAT_AREA] > (raw_w * raw_h * 0.14):
+        if center_label != 0 and stats[center_label, cv2.CC_STAT_AREA] > (raw_w * raw_h * 0.12):
             best_label = center_label
         else:
             max_score = 0.0
             for i in range(1, num_labels):
                 area = stats[i, cv2.CC_STAT_AREA]
-                if area < (raw_w * raw_h * 0.12):
+                if area < (raw_w * raw_h * 0.10):
                     continue
                 bx, by, bw, bh, _ = stats[i]
                 dist_to_center = np.hypot((bx + bw / 2.0) - cx_init, (by + bh / 2.0) - cy_init)
@@ -333,70 +397,354 @@ def get_bubble_safe_zone(
                     max_score = score
                     best_label = i
 
-    # Nếu là vùng screentone xám hoặc chữ nổi không viền bóng trắng -> dùng trực tiếp lòng bbox (trừ vùng đã chiếm)
+    pad = margin_px if margin_px is not None else max(4, min(8, int(min(raw_w, raw_h) * 0.045)))
+
     if best_label == -1:
+        # Không phải bóng thoại nền trắng (ví dụ chữ nổi trên nền xám screentone) -> dùng khung chữ nhật co biên
+        fallback = np.zeros((raw_h, raw_w), dtype=np.uint8)
+        px = min(pad, max(1, raw_w // 6))
+        py = min(pad, max(1, raw_h // 6))
+        fallback[py : raw_h - py, px : raw_w - px] = 255
         if occupied_mask is not None:
-            occ_roi = occupied_mask[y1:y2, x1:x2]
-            free_y, free_x = np.where(occ_roi == 0)
-            if free_x.size > (raw_w * raw_h * 0.25):
-                f_cx = float(np.mean(free_x))
-                f_cy = float(np.mean(free_y))
-                f_w = min(float(np.percentile(free_x, 94) - np.percentile(free_x, 6)), raw_w * 0.88)
-                f_h = min(float(np.percentile(free_y, 94) - np.percentile(free_y, 6)), raw_h * 0.86)
-                return (x1 + f_cx, y1 + f_cy, max(f_w, raw_w * 0.55), max(f_h, raw_h * 0.55))
-        return (x1 + raw_w / 2.0, y1 + raw_h / 2.0, raw_w * 0.88, raw_h * 0.86)
+            fallback = cv2.bitwise_and(fallback, cv2.bitwise_not(occupied_mask[y1:y2, x1:x2]))
+        ys, xs = np.where(fallback > 0)
+        if xs.size > 0:
+            return fallback, float(np.mean(xs)), float(np.mean(ys)), False
+        return fallback, raw_w / 2.0, raw_h / 2.0, False
 
-    bubble_mask = np.uint8(labels == best_label) * 255
-    contours, _ = cv2.findContours(bubble_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    filled_bubble = np.zeros_like(bubble_mask)
-    cv2.drawContours(filled_bubble, contours, -1, 255, thickness=cv2.FILLED)
+    bubble_comp = np.uint8(labels == best_label) * 255
+    # Chỉ lấp các lỗ nhỏ bên trong lòng trắng (nếu còn sót hạt), TUYỆT ĐỐI giữ nguyên vết lõm do viền cong hoặc đầu nhân vật!
+    inv = cv2.bitwise_not(bubble_comp)
+    num_h, labels_h, stats_h, _ = cv2.connectedComponentsWithStats(inv, connectivity=8)
+    filled_bubble = bubble_comp.copy()
+    for h_idx in range(1, num_h):
+        hx, hy, hw, hh, h_area = stats_h[h_idx]
+        touches_edge = hx == 0 or hy == 0 or (hx + hw >= raw_w) or (hy + hh >= raw_h)
+        if not touches_edge and h_area < (raw_w * raw_h * 0.08):
+            filled_bubble[labels_h == h_idx] = 255
+
+    # Chặn cứng mọi pixel tối của viền đen bóng thoại (roi <= 205) và vùng chữ đã chiếm
+    filled_bubble[roi <= 205] = 0
     if occupied_mask is not None:
-        filled_bubble = cv2.bitwise_and(filled_bubble, cv2.bitwise_not(occupied_mask[y1:y2, x1:x2]))
+        filled_bubble[occupied_mask[y1:y2, x1:x2] > 0] = 0
 
-    padded = cv2.copyMakeBorder(filled_bubble, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    if pad > 0:
+        k_erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad * 2 + 1, pad * 2 + 1))
+        playable = cv2.erode(filled_bubble, k_erode, iterations=1)
+        if np.count_nonzero(playable) < (raw_w * raw_h * 0.05):
+            playable = cv2.erode(filled_bubble, np.ones((3, 3), np.uint8), iterations=1)
+    else:
+        playable = filled_bubble
+
+    padded = cv2.copyMakeBorder(playable, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
     dist = cv2.distanceTransform(padded, cv2.DIST_L2, 5)[1:-1, 1:-1]
-
     max_dist = float(dist.max())
-    if max_dist <= 2.0:
-        return (x1 + raw_w / 2.0, y1 + raw_h / 2.0, raw_w * 0.84, raw_h * 0.84)
+    if max_dist <= 1.5:
+        return playable, raw_w / 2.0, raw_h / 2.0, True
 
-    core_y, core_x = np.where(dist >= max_dist * 0.62)
+    core_y, core_x = np.where(dist >= max_dist * 0.65)
     weights = dist[core_y, core_x] ** 2
     local_cx = float(np.average(core_x, weights=weights))
     local_cy = float(np.average(core_y, weights=weights))
+    return playable, local_cx, local_cy, True
 
-    # Đo độ rộng thực tế qua dải băng ngang quanh tâm để tận dụng tối đa chiều ngang bóng thoại dọc tiếng Nhật
-    band_half_h = max(2, int(raw_h * 0.16))
-    by1 = max(0, int(local_cy) - band_half_h)
-    by2 = min(raw_h, int(local_cy) + band_half_h + 1)
-    row_widths = []
-    for ry in range(by1, by2):
-        row = filled_bubble[ry, :] > 0
-        lx = int(local_cx)
-        while lx > 0 and row[lx - 1]:
-            lx -= 1
-        rx = int(local_cx)
-        while rx < raw_w - 1 and row[rx + 1]:
-            rx += 1
-        row_widths.append(2.0 * min(local_cx - lx, rx - local_cx))
-    chord_w = float(np.median(row_widths)) if row_widths else raw_w * 0.80
 
-    col = filled_bubble[:, int(local_cx)] > 0
+def get_bubble_safe_zone(
+    img_gray_cleaned: np.ndarray,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    occupied_mask: np.ndarray = None
+):
+    """Hàm tương thích ngược trả về (center_x, center_y, safe_w, safe_h) của bóng thoại."""
+    raw_w = x2 - x1
+    raw_h = y2 - y1
+    playable, local_cx, local_cy, _ = _extract_bubble_playable_mask(
+        img_gray_cleaned, x1, y1, x2, y2, occupied_mask=occupied_mask
+    )
+    row = playable[min(raw_h - 1, max(0, int(local_cy))), :] > 0
+    col = playable[:, min(raw_w - 1, max(0, int(local_cx)))] > 0
+
+    lx = int(local_cx)
+    while lx > 0 and row[lx - 1]:
+        lx -= 1
+    rx = int(local_cx)
+    while rx < raw_w - 1 and row[rx + 1]:
+        rx += 1
     ty = int(local_cy)
     while ty > 0 and col[ty - 1]:
         ty -= 1
     by = int(local_cy)
     while by < raw_h - 1 and col[by + 1]:
         by += 1
-    chord_h = 2.0 * min(local_cy - ty, by - local_cy)
 
-    safe_w = max(chord_w * 0.90, max_dist * 1.68, raw_w * 0.56)
-    safe_h = max(chord_h * 0.88, max_dist * 1.65, raw_h * 0.58)
-
-    safe_w = min(safe_w, raw_w * 0.90)
-    safe_h = min(safe_h, raw_h * 0.88)
-
+    safe_w = max(16.0, 2.0 * min(local_cx - lx, rx - local_cx))
+    safe_h = max(16.0, 2.0 * min(local_cy - ty, by - local_cy))
     return (x1 + local_cx, y1 + local_cy, safe_w, safe_h)
+
+
+def _build_scanline_spans(
+    playable_mask: np.ndarray,
+    anchor_cx: float,
+    anchor_cy: float,
+) -> tuple[np.ndarray, np.ndarray, int, int]:
+    """
+    Trên từng dòng pixel y của bóng thoại, đo chính xác đoạn ngang [left_x[y], right_x[y]]
+    nằm hoàn toàn trong vùng lòng trắng an toàn quanh trục tâm bóng thoại.
+    """
+    h, w = playable_mask.shape[:2]
+    left_x = np.zeros(h, dtype=np.float32)
+    right_x = np.zeros(h, dtype=np.float32)
+
+    icx = min(w - 1, max(0, int(round(anchor_cx))))
+    icy = min(h - 1, max(0, int(round(anchor_cy))))
+
+    def measure_row(ry: int, ref_x: int) -> tuple[int, int, int]:
+        row = playable_mask[ry, :] > 0
+        if not np.any(row):
+            return 0, 0, -1
+        # Tìm tất cả các đoạn liên tục màu trắng trên dòng ry
+        padded = np.concatenate(([False], row, [False]))
+        starts = np.flatnonzero(padded[1:] & ~padded[:-1])
+        ends = np.flatnonzero(~padded[1:] & padded[:-1])  # exclusive
+        best_seg = None
+        best_dist = 1e9
+        for s, e in zip(starts, ends):
+            if e - s < 10:
+                continue
+            if s <= ref_x < e:
+                return int(s), int(e), int((s + e) // 2)
+            mid = (s + e) // 2
+            d = min(abs(ref_x - s), abs(ref_x - e), abs(ref_x - mid))
+            if d < best_dist and d <= max(18, w // 5):
+                best_dist = d
+                best_seg = (int(s), int(e), int(mid))
+        return best_seg if best_seg is not None else (0, 0, -1)
+
+    # Quét từ tâm icy đi lên và đi xuống để bám theo độ nghiêng tự nhiên của bóng thoại
+    cur_ref = icx
+    top_valid = icy
+    for ry in range(icy, -1, -1):
+        s, e, mid = measure_row(ry, cur_ref)
+        if mid == -1 or (e - s) < 12:
+            break
+        left_x[ry] = float(s)
+        right_x[ry] = float(e)
+        cur_ref = int(round(0.7 * cur_ref + 0.3 * mid))
+        top_valid = ry
+
+    cur_ref = icx
+    bot_valid = icy
+    for ry in range(icy, h):
+        s, e, mid = measure_row(ry, cur_ref)
+        if mid == -1 or (e - s) < 12:
+            break
+        left_x[ry] = float(s)
+        right_x[ry] = float(e)
+        cur_ref = int(round(0.7 * cur_ref + 0.3 * mid))
+        bot_valid = ry
+
+    return left_x, right_x, top_valid, bot_valid
+
+
+def _wrap_into_variable_line_widths(
+    word_widths: list[float],
+    space_w: float,
+    words: list[str],
+    line_limits: list[float],
+) -> list[str] | None:
+    """
+    Quy hoạch động xếp N âm tiết tiếng Việt (GIỮ NGUYÊN VẸN 100% TỪ) vào đúng K dòng
+    sao cho chiều dài dòng thứ k <= line_limits[k] (bám khít đường cong hẹp ở đỉnh/đáy hình elip,
+    rộng ở phần bụng giữa bóng thoại!).
+    """
+    n = len(words)
+    k_lines = len(line_limits)
+    if n == 0 or k_lines <= 0:
+        return None
+    if any(lim < 10.0 for lim in line_limits):
+        return None
+
+    inf = 1e12
+    # dp[line_idx][word_idx] = chi phí nhỏ nhất để xếp words[word_idx:] vào line_limits[line_idx:]
+    dp = [[inf] * (n + 1) for _ in range(k_lines + 1)]
+    choice = [[-1] * (n + 1) for _ in range(k_lines + 1)]
+    dp[k_lines][n] = 0.0
+
+    for l_idx in range(k_lines - 1, -1, -1):
+        limit = line_limits[l_idx]
+        remaining_lines = k_lines - 1 - l_idx
+        for i in range(n - 1, -1, -1):
+            # Mỗi dòng còn lại phải có ít nhất 1 từ
+            if (n - i) < (k_lines - l_idx):
+                continue
+            line_w = 0.0
+            for j in range(i + 1, n - remaining_lines + 1):
+                w_px = word_widths[j - 1]
+                line_w = w_px if j == i + 1 else (line_w + space_w + w_px)
+                if line_w > limit:
+                    break
+                if dp[l_idx + 1][j] >= inf:
+                    continue
+
+                fill_ratio = line_w / max(1.0, limit)
+                # Ưu tiên lấp đầy cân đối theo hình dáng elip (fill_ratio ~ 0.78..0.92 đẹp nhất)
+                slack = 1.0 - fill_ratio
+                orphan_pen = 18.0 if (l_idx == k_lines - 1 and (j - i) == 1 and n >= 4) else 0.0
+                cost = (slack ** 2) * 80.0 + orphan_pen + dp[l_idx + 1][j]
+                if cost < dp[l_idx][i]:
+                    dp[l_idx][i] = cost
+                    choice[l_idx][i] = j
+
+    if dp[0][0] >= inf:
+        return None
+
+    result: list[str] = []
+    curr = 0
+    for l_idx in range(k_lines):
+        nxt_j = choice[l_idx][curr]
+        if nxt_j == -1:
+            return None
+        result.append(" ".join(words[curr:nxt_j]))
+        curr = nxt_j
+    return result if curr == n else None
+
+
+def _fit_text_inside_bubble_contour(
+    draw: ImageDraw.ImageDraw,
+    words: list[str],
+    font_cache: dict[int, ImageFont.FreeTypeFont],
+    max_font_size: int,
+    min_font_size: int,
+    left_x: np.ndarray,
+    right_x: np.ndarray,
+    top_valid: int,
+    bot_valid: int,
+    anchor_cx: float,
+    anchor_cy: float,
+    stroke_pad_px: float = 3.0,
+) -> tuple[int, list[str], list[tuple[float, float, float]], int] | None:
+    """
+    Tìm cỡ chữ lớn nhất (từ max_font_size xuống min_font_size) và cách ngắt dòng hình kim cương/elip
+    để MỌI DÒNG CHỮ (kể cả viền trắng stroke) nằm 100% bên trong [left_x[y], right_x[y]] của bóng thoại.
+    Trả về: (font_size, lines, [(line_top_y, line_left_bound, line_right_bound), ...], line_spacing)
+    """
+    avail_total_h = bot_valid - top_valid + 1
+    if avail_total_h < 12:
+        return None
+
+    for size in range(max_font_size, min_font_size - 1, -1):
+        font = font_cache[size]
+        word_widths = [draw.textlength(w, font=font) for w in words]
+        space_w = draw.textlength(" ", font=font)
+
+        sample_bbox = font.getbbox("Ấg")
+        glyph_h = max(size, int(sample_bbox[3] - sample_bbox[1]))
+        line_spacing = max(2, int(round(size * 0.18)))
+        step_y = glyph_h + line_spacing
+
+        max_possible_lines = min(len(words), max(1, (avail_total_h + line_spacing) // step_y))
+        if max_possible_lines <= 0:
+            continue
+
+        # Thử số lượng dòng K từ ít nhất có thể tới nhiều dòng (ưu tiên ít dòng gọn gàng nếu vừa chiều ngang)
+        total_raw_len = sum(word_widths) + space_w * max(0, len(words) - 1)
+        peak_w = float(np.max(right_x[top_valid : bot_valid + 1] - left_x[top_valid : bot_valid + 1]))
+        if max(word_widths) + stroke_pad_px * 2 > peak_w:
+            continue
+
+        min_k = max(1, int(total_raw_len // max(1.0, peak_w)))
+
+        best_layout_for_size = None
+        best_center_dist = 1e9
+
+        for k_lines in range(min_k, max_possible_lines + 1):
+            block_h = k_lines * glyph_h + (k_lines - 1) * line_spacing
+            if block_h > avail_total_h:
+                break
+
+            min_top = top_valid
+            max_top = bot_valid - block_h + 1
+            ideal_top = int(round(anchor_cy - block_h / 2.0))
+
+            # Quét các vị trí đặt khối chữ quanh tâm thị giác (dịch lên/xuống nếu đầu nhân vật nhô vào đáy bóng thoại!)
+            candidate_tops = sorted(
+                set(
+                    max(min_top, min(max_top, ideal_top + delta))
+                    for delta in (0, -6, 6, -12, 12, -20, 20, -30, 30)
+                ),
+                key=lambda ty: abs((ty + block_h / 2.0) - anchor_cy),
+            )
+            mid_top = (min_top + max_top) // 2
+            if mid_top not in candidate_tops:
+                candidate_tops.append(mid_top)
+
+            for top_y in candidate_tops:
+                line_bounds: list[tuple[float, float, float]] = []
+                line_limits: list[float] = []
+                valid_bands = True
+
+                for l_idx in range(k_lines):
+                    ry1 = top_y + l_idx * step_y
+                    ry2 = min(bot_valid, ry1 + glyph_h - 1)
+                    if ry2 < ry1:
+                        valid_bands = False
+                        break
+                    # Bề ngang an toàn thực tế tại đúng cao độ dòng l_idx!
+                    l_bound = float(np.max(left_x[ry1 : ry2 + 1])) + stroke_pad_px
+                    r_bound = float(np.min(right_x[ry1 : ry2 + 1])) - stroke_pad_px
+                    avail_w = r_bound - l_bound
+                    if avail_w < 12.0:
+                        valid_bands = False
+                        break
+                    line_bounds.append((float(ry1), l_bound, r_bound))
+                    line_limits.append(avail_w)
+
+                if not valid_bands:
+                    continue
+
+                # Chống tràn ngang sang cột kế bên trong bóng thoại đôi thông nhau:
+                # Khóa bề rộng mỗi dòng <= 1.28x trung vị bề rộng của khối dòng đang xét
+                if len(line_limits) >= 3:
+                    med_w = float(np.median(line_limits))
+                    cap_w = med_w * 1.28
+                    capped_bounds: list[tuple[float, float, float]] = []
+                    capped_limits: list[float] = []
+                    for ry_top, lb, rb in line_bounds:
+                        span = rb - lb
+                        if span > cap_w:
+                            mid = (lb + rb) / 2.0
+                            # Ưu tiên giữ biên sát tâm khối chữ chung
+                            ref_mid = float(np.median([(b[1] + b[2]) / 2.0 for b in line_bounds]))
+                            new_lb = max(lb, min(rb - cap_w, ref_mid - cap_w / 2.0))
+                            new_rb = new_lb + cap_w
+                            capped_bounds.append((ry_top, new_lb, new_rb))
+                            capped_limits.append(cap_w)
+                        else:
+                            capped_bounds.append((ry_top, lb, rb))
+                            capped_limits.append(span)
+                    line_bounds = capped_bounds
+                    line_limits = capped_limits
+
+                wrapped = _wrap_into_variable_line_widths(
+                    word_widths, space_w, words, line_limits
+                )
+                if wrapped is not None:
+                    c_dist = abs((top_y + block_h / 2.0) - anchor_cy)
+                    if c_dist < best_center_dist:
+                        best_center_dist = c_dist
+                        best_layout_for_size = (size, wrapped, line_bounds, line_spacing)
+                    if c_dist <= 4.0:
+                        break
+
+            if best_layout_for_size is not None and best_center_dist <= 8.0:
+                break
+
+        if best_layout_for_size is not None:
+            return best_layout_for_size
+
+    return None
 
 
 def _deduplicate_db_regions(regions: list) -> list:
@@ -438,7 +786,7 @@ def _deduplicate_db_regions(regions: list) -> list:
 
 
 def _normalize_vietnamese_text(text: str) -> str:
-    """Chuẩn hóa khoảng trắng và gắn liền dấu câu vào âm tiết trước để dấu ! ? , . không bao giờ rớt lẻ dòng."""
+    """Chuẩn hóa khoảng trắng và gắn liền dấu câu vào âm tiết trước."""
     cleaned = re.sub(r"\s+", " ", text.strip())
     cleaned = re.sub(r"\s+([,.;:!?…~]+)", r"\1", cleaned)
     return cleaned
@@ -450,26 +798,18 @@ def _wrap_words_balanced(
     font: ImageFont.FreeTypeFont,
     max_width: float,
 ) -> list[str] | None:
-    """
-    Thuật toán quy hoạch động (Dynamic Programming) ngắt dòng cân đối cho tiếng Việt:
-    - TUYỆT ĐỐI KHÔNG cắt đôi âm tiết tiếng Việt (nếu có bất kỳ từ nào dài hơn max_width -> trả về None
-      để vòng lặp tự động hạ cỡ chữ xuống cho đến khi từ nằm trọn trên 1 dòng).
-    - Cân bằng độ dài các dòng (tránh dòng quá dài đi kèm dòng cuối 1 chữ mồ côi).
-    """
+    """Hàm ngắt dòng cân bằng trên khung chữ nhật đều (dùng cho vùng không viền bóng thoại & test)."""
     if not words:
         return []
-
     word_widths = [draw.textlength(w, font=font) for w in words]
     if any(w_px > max_width for w_px in word_widths):
         return None
-
     space_w = draw.textlength(" ", font=font)
     n = len(words)
     inf = 1e12
     dp = [inf] * (n + 1)
     nxt = [n] * (n + 1)
     dp[n] = 0.0
-
     for i in range(n - 1, -1, -1):
         line_w = 0.0
         for j in range(i + 1, n + 1):
@@ -477,22 +817,18 @@ def _wrap_words_balanced(
             line_w = word_widths[w_idx] if j == i + 1 else (line_w + space_w + word_widths[w_idx])
             if line_w > max_width:
                 break
-
             slack = (max_width - line_w) / max(1.0, max_width)
             if j == n:
                 orphan_penalty = 22.0 if (j - i == 1 and n >= 3) else 0.0
                 cost = (slack ** 2) * 35.0 + orphan_penalty
             else:
                 cost = (slack ** 2) * 100.0 + 14.0
-
             total = cost + dp[j]
             if total < dp[i]:
                 dp[i] = total
                 nxt[i] = j
-
     if dp[0] >= inf:
         return None
-
     lines: list[str] = []
     curr = 0
     while curr < n:
@@ -502,13 +838,13 @@ def _wrap_words_balanced(
     return lines
 
 
-def _emergency_wrap_at_min_font(
+def _emergency_wrap_inside_spans(
     draw: ImageDraw.ImageDraw,
     words: list[str],
     font: ImageFont.FreeTypeFont,
     max_width: float,
 ) -> list[str]:
-    """Chỉ dùng ở cỡ chữ nhỏ nhất (8pt) khi gặp tên riêng nước ngoài siêu dài vượt cả chiều ngang bóng thoại."""
+    """Dự phòng cuối cùng ở cỡ chữ nhỏ nhất (6pt) cho tên riêng nước ngoài siêu dài (VD: YAREMENKO)."""
     lines: list[str] = []
     current = ""
     for word in words:
@@ -525,8 +861,8 @@ def _emergency_wrap_at_min_font(
             chunk = ""
             for ch in word:
                 test_chunk = chunk + ch
-                if chunk and draw.textlength(test_chunk, font=font) > max_width:
-                    lines.append(chunk)
+                if chunk and draw.textlength(test_chunk, font=font) > max_width - 6:
+                    lines.append(chunk + "-")
                     chunk = ch
                 else:
                     chunk = test_chunk
@@ -562,13 +898,13 @@ def render_translated_text_on_page(
         raw_regions = db.query(TextRegion).filter(TextRegion.page_id == page_id).all()
         regions = _deduplicate_db_regions(raw_regions)
 
-        # Ưu tiên vẽ bóng thoại gọn trước, khung to vẽ sau để chống đè chữ thông minh
+        # Ưu tiên vẽ các bóng thoại gọn trước, khung lớn bao trùm vẽ sau để tự động né vùng đã chiếm
         regions.sort(key=lambda r: (
             (json.loads(r.bbox_json)[2] - json.loads(r.bbox_json)[0]) *
             (json.loads(r.bbox_json)[3] - json.loads(r.bbox_json)[1])
         ))
 
-        auto_default_cap = max(16, min(30, int(min(w_img, h_img) * 0.024)))
+        auto_default_cap = max(15, min(28, int(min(w_img, h_img) * 0.022)))
 
         for region in regions:
             bbox = json.loads(region.bbox_json)
@@ -580,118 +916,178 @@ def render_translated_text_on_page(
             if raw_w <= 16 or raw_h <= 16:
                 continue
 
-            center_x, center_y, box_width, box_height = get_bubble_safe_zone(
-                img_gray_cleaned, x1, y1, x2, y2, occupied_mask=occupied_mask
-            )
-
             text = _normalize_vietnamese_text(region.translated_text)
             if not text:
                 continue
             words = text.split()
 
             if region.font_size is not None:
-                max_font_size = max(8, min(72, int(region.font_size)))
+                max_font_size = max(6, min(72, int(region.font_size)))
             else:
                 max_font_size = auto_default_cap
 
             font_cache = {
                 size: ImageFont.truetype(resolved_font, size)
-                for size in range(8, max_font_size + 1)
+                for size in range(6, max_font_size + 1)
             }
             alignment = region.alignment if region.alignment in ("left", "right") else "center"
 
-            best_font_size = 8
-            best_lines: list[str] = []
-            best_line_spacing = 2
+            # Lượt 1: Dàn chữ lọt lòng 100% biên dạng cong của bóng thoại với đệm biên chuẩn (4..7px)
+            playable, local_cx, local_cy, is_white_bubble = _extract_bubble_playable_mask(
+                img_gray_cleaned, x1, y1, x2, y2, occupied_mask=occupied_mask
+            )
+            left_x, right_x, top_valid, bot_valid = _build_scanline_spans(
+                playable, local_cx, local_cy
+            )
+            contour_fit = _fit_text_inside_bubble_contour(
+                draw,
+                words,
+                font_cache,
+                max_font_size=max_font_size,
+                min_font_size=8,
+                left_x=left_x,
+                right_x=right_x,
+                top_valid=top_valid,
+                bot_valid=bot_valid,
+                anchor_cx=local_cx,
+                anchor_cy=local_cy,
+                stroke_pad_px=2.5,
+            )
 
-            # Vòng 1: Giữ nguyên vẹn 100% âm tiết tiếng Việt trong lòng Safe-Zone chuẩn
-            for size in range(max_font_size, 7, -1):
-                font = font_cache[size]
-                lines = _wrap_words_balanced(draw, words, font, box_width)
-                if lines is None:
-                    continue
-
-                line_spacing = max(2, int(size * 0.20))
-                full_text = "\n".join(lines)
-                t_left, t_top, t_right, t_bottom = draw.multiline_textbbox(
-                    (0, 0), full_text, font=font, spacing=line_spacing, align=alignment
+            # Lượt 2: Nếu câu dịch quá dài trong bóng thoại nhỏ hẹp, giảm nhẹ đệm biên xuống 2px và cho phép hạ tới 6pt
+            # (VẪN NẰM TRỌN 100% BÊN TRONG VIỀN ĐEN BÓNG THOẠI — tuyệt đối không tràn ra ngoài!)
+            if contour_fit is None and is_white_bubble:
+                tight_playable, local_cx, local_cy, _ = _extract_bubble_playable_mask(
+                    img_gray_cleaned, x1, y1, x2, y2, occupied_mask=occupied_mask, margin_px=2
                 )
-                if (t_right - t_left) <= box_width and (t_bottom - t_top) <= box_height:
-                    best_font_size = size
-                    best_lines = lines
-                    best_line_spacing = line_spacing
-                    break
+                left_x, right_x, top_valid, bot_valid = _build_scanline_spans(
+                    tight_playable, local_cx, local_cy
+                )
+                contour_fit = _fit_text_inside_bubble_contour(
+                    draw,
+                    words,
+                    font_cache,
+                    max_font_size=min(max_font_size, 14),
+                    min_font_size=6,
+                    left_x=left_x,
+                    right_x=right_x,
+                    top_valid=top_valid,
+                    bot_valid=bot_valid,
+                    anchor_cx=local_cx,
+                    anchor_cy=local_cy,
+                    stroke_pad_px=1.5,
+                )
 
-            # Vòng 2: Với các bóng thoại dọc siêu hẹp của Nhật, nới nhẹ chiều ngang lên 94% khung bbox
-            # để vẫn giữ trọn âm tiết tiếng Việt ở cỡ chữ dễ đọc (8..13pt) thay vì cắt đôi chữ!
-            if not best_lines:
-                relaxed_w = max(box_width, raw_w * 0.94)
-                relaxed_h = max(box_height, raw_h * 0.94)
-                for size in range(min(max_font_size, 14), 7, -1):
-                    font = font_cache[size]
-                    lines = _wrap_words_balanced(draw, words, font, relaxed_w)
-                    if lines is None:
-                        continue
-                    line_spacing = max(2, int(size * 0.18))
-                    full_text = "\n".join(lines)
-                    t_left, t_top, t_right, t_bottom = draw.multiline_textbbox(
-                        (0, 0), full_text, font=font, spacing=line_spacing, align=alignment
+            if contour_fit is not None:
+                best_font_size, best_lines, line_bounds, _ = contour_fit
+                font = font_cache[best_font_size]
+                stroke_w = max(2, int(round(best_font_size * 0.13)))
+                is_dark_panel = (not is_white_bubble) and float(
+                    np.median(img_gray_cleaned[y1:y2, x1:x2])
+                ) < 55.0
+                fg_color = "white" if is_dark_panel else "black"
+                halo_color = "black" if is_dark_panel else "white"
+
+                # Tìm trục tâm ngang chung mượt mà của khối chữ, đồng thời kẹp chặt từng dòng vào [l_bound, r_bound]
+                shared_axis_x = float(
+                    np.median([(lb + rb) / 2.0 for _, lb, rb in line_bounds])
+                )
+
+                drawn_boxes: list[tuple[int, int, int, int]] = []
+                for line_str, (ry_top, l_bound, r_bound) in zip(best_lines, line_bounds):
+                    lb_x1, lb_y1, lb_x2, lb_y2 = draw.textbbox((0, 0), line_str, font=font)
+                    lw = lb_x2 - lb_x1
+                    avail_span = r_bound - l_bound
+
+                    if alignment == "left":
+                        local_dx = l_bound - lb_x1
+                    elif alignment == "right":
+                        local_dx = r_bound - lw - lb_x1
+                    else:
+                        target_left = shared_axis_x - lw / 2.0
+                        clamped_left = max(l_bound, min(r_bound - lw, target_left))
+                        if lw > avail_span:
+                            clamped_left = (l_bound + r_bound - lw) / 2.0
+                        local_dx = clamped_left - lb_x1
+
+                    local_dy = ry_top - lb_y1
+                    px_x = x1 + local_dx
+                    px_y = y1 + local_dy
+
+                    px_x = max(2.0 - lb_x1, min(w_img - lw - lb_x1 - 2.0, px_x))
+                    px_y = max(2.0 - lb_y1, min(h_img - (lb_y2 - lb_y1) - lb_y1 - 2.0, px_y))
+
+                    draw.text(
+                        (px_x, px_y),
+                        line_str,
+                        font=font,
+                        fill=fg_color,
+                        stroke_width=stroke_w,
+                        stroke_fill=halo_color,
                     )
-                    if (t_right - t_left) <= relaxed_w and (t_bottom - t_top) <= relaxed_h:
-                        best_font_size = size
-                        best_lines = lines
-                        best_line_spacing = line_spacing
-                        box_width = relaxed_w
-                        break
+                    drawn_boxes.append(
+                        (
+                            int(px_x + lb_x1),
+                            int(px_y + lb_y1),
+                            int(px_x + lb_x2),
+                            int(px_y + lb_y2),
+                        )
+                    )
 
-            # Vòng 3 (Chỉ dành cho tên riêng nước ngoài siêu dài vượt cả khung ở 8pt)
-            if not best_lines:
-                best_font_size = 8
-                best_line_spacing = 2
-                best_lines = _emergency_wrap_at_min_font(
-                    draw, words, font_cache[8], max(box_width, raw_w * 0.94)
-                )
+                if drawn_boxes:
+                    pad_occ = 5
+                    ox1 = max(0, min(b[0] for b in drawn_boxes) - pad_occ)
+                    oy1 = max(0, min(b[1] for b in drawn_boxes) - pad_occ)
+                    ox2 = min(w_img, max(b[2] for b in drawn_boxes) + pad_occ)
+                    oy2 = min(h_img, max(b[3] for b in drawn_boxes) + pad_occ)
+                    occupied_mask[oy1:oy2, ox1:ox2] = 255
+                continue
 
-            font = font_cache[best_font_size]
+            # Dự phòng cuối cùng (khi gặp tên riêng siêu dài như YAREMENKO trong bóng thoại quá hẹp ở 6..8pt):
+            # Tự động gạch nối tên riêng vừa đúng chiều rộng thực tế của bóng thoại chứ KHÔNG tràn viền!
+            span_widths = right_x[top_valid : bot_valid + 1] - left_x[top_valid : bot_valid + 1]
+            inner_safe_w = (
+                float(np.percentile(span_widths, 65)) - 4.0
+                if span_widths.size > 0 and float(np.max(span_widths)) >= 18.0
+                else raw_w * 0.78
+            )
+            inner_safe_w = max(20.0, inner_safe_w)
+
+            fallback_size = 7 if raw_w < 70 else 8
+            font = font_cache[fallback_size]
+            best_lines = _emergency_wrap_inside_spans(draw, words, font, inner_safe_w)
+            line_spacing = 2
             full_text = "\n".join(best_lines)
-
             t_left, t_top, t_right, t_bottom = draw.multiline_textbbox(
-                (0, 0), full_text, font=font, spacing=best_line_spacing, align=alignment
+                (0, 0), full_text, font=font, spacing=line_spacing, align=alignment
             )
             text_w = t_right - t_left
             text_h = t_bottom - t_top
 
-            if alignment == "left":
-                draw_x = center_x - (box_width / 2.0) - t_left
-            elif alignment == "right":
-                draw_x = center_x + (box_width / 2.0) - text_w - t_left
-            else:
-                draw_x = center_x - (text_w / 2.0) - t_left
-            draw_y = center_y - (text_h / 2.0) - t_top
-
-            # Giữ chữ luôn nằm gọn trong biên trang truyện
+            cx_global = x1 + local_cx
+            cy_global = y1 + (
+                (top_valid + bot_valid) / 2.0 if bot_valid > top_valid else local_cy
+            )
+            draw_x = cx_global - (text_w / 2.0) - t_left
+            draw_y = cy_global - (text_h / 2.0) - t_top
             draw_x = max(2.0 - t_left, min(w_img - text_w - t_left - 2.0, draw_x))
             draw_y = max(2.0 - t_top, min(h_img - text_h - t_top - 2.0, draw_y))
 
-            stroke_w = max(2, int(round(best_font_size * 0.14)))
             draw.multiline_text(
                 (draw_x, draw_y),
                 full_text,
                 font=font,
                 fill="black",
-                spacing=best_line_spacing,
+                spacing=line_spacing,
                 align=alignment,
-                stroke_width=stroke_w,
+                stroke_width=2,
                 stroke_fill="white",
             )
-
-            # Đánh dấu đúng vùng chữ thực tế vừa vẽ (+6px đệm) để không chặn oan bóng thoại sát bên
-            pad_occ = 6
-            occ_x1 = max(0, int(draw_x + t_left - pad_occ))
-            occ_y1 = max(0, int(draw_y + t_top - pad_occ))
-            occ_x2 = min(w_img, int(draw_x + t_right + pad_occ))
-            occ_y2 = min(h_img, int(draw_y + t_bottom + pad_occ))
-            occupied_mask[occ_y1:occ_y2, occ_x1:occ_x2] = 255
+            pad_occ = 5
+            occupied_mask[
+                max(0, int(draw_y + t_top - pad_occ)) : min(h_img, int(draw_y + t_bottom + pad_occ)),
+                max(0, int(draw_x + t_left - pad_occ)) : min(w_img, int(draw_x + t_right + pad_occ)),
+            ] = 255
 
         filename = os.path.basename(resolve_project_path(page.original_path))
         output_path = str(out_dir_path / f"final_{filename}")
@@ -704,7 +1100,7 @@ def render_translated_text_on_page(
 
 
 def process_comic_page(page_id: int, font_path: str = DEFAULT_FONT_PATH, use_lama_api: bool = False):
-    """Hàm tổng hợp tạo mặt nạ thích ứng nền + tẩy chữ + dàn chữ cân đối tiếng Việt."""
+    """Hàm tổng hợp tạo mặt nạ thích ứng nền + tẩy chữ + dàn chữ theo biên dạng bóng thoại."""
     db = SessionLocal()
     try:
         page = db.query(ComicPage).filter(ComicPage.id == page_id).first()
@@ -725,6 +1121,15 @@ def process_comic_page(page_id: int, font_path: str = DEFAULT_FONT_PATH, use_lam
     )
     if not cleaned_file:
         return None
+
+    db = SessionLocal()
+    try:
+        page = db.query(ComicPage).filter(ComicPage.id == page_id).first()
+        if page is not None:
+            page.clean_path = str(Path(cleaned_file).relative_to(BASE_DIR)).replace("\\", "/")
+            db.commit()
+    finally:
+        db.close()
 
     return render_translated_text_on_page(
         page_id=page_id,

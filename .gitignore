@@ -36,3 +36,9 @@ frontend/dist/
 # Bỏ qua các tệp tài liệu Word (.docx và file tạm Word ~$*.docx)
 *.docx
 ~$*.docx
+*.pdf
+~$*.pdf
+*.xlsx
+~$*.xlsx
+*.rar
+~$*.rar
