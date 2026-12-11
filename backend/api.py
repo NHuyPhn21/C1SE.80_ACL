@@ -1316,7 +1316,7 @@ def rerun_page_ocr(page_id: int) -> dict:
             raise HTTPException(status_code=404, detail="Original page image not found")
 
         from PIL import Image
-        from ai_core.text_extractor import get_ai_models
+        from ai_core.text_extractor import get_ai_models, run_smart_mocr
 
         _, mocr = get_ai_models()
         image = Image.open(image_path).convert("RGB")
@@ -1325,7 +1325,7 @@ def rerun_page_ocr(page_id: int) -> dict:
                 continue
             x1, y1, x2, y2 = json.loads(region.bbox_json)
             crop = image.crop((x1, y1, x2, y2))
-            region.original_text = mocr(crop).strip()
+            region.original_text = run_smart_mocr(mocr, crop)
             region.translated_text = ""
         db.commit()
         db.refresh(page)
@@ -1405,7 +1405,7 @@ def create_bubble(
             if image_path.is_file():
                 try:
                     from PIL import Image
-                    from ai_core.text_extractor import get_ai_models
+                    from ai_core.text_extractor import get_ai_models, run_smart_mocr
 
                     _, mocr = get_ai_models()
                     with Image.open(image_path) as raw_img:
@@ -1414,7 +1414,7 @@ def create_bubble(
                         cy1 = max(0, min(rgb_img.height - 1, int(y1)))
                         cx2 = max(cx1 + 1, min(rgb_img.width, int(x2)))
                         cy2 = max(cy1 + 1, min(rgb_img.height, int(y2)))
-                        ocr_text = mocr(rgb_img.crop((cx1, cy1, cx2, cy2))).strip()
+                        ocr_text = run_smart_mocr(mocr, rgb_img.crop((cx1, cy1, cx2, cy2)))
                 except Exception:
                     ocr_text = ""
         region = TextRegion(
