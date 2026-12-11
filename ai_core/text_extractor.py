@@ -74,7 +74,12 @@ def get_ai_models(yolo_weight_path: str = DEFAULT_YOLO_WEIGHTS):
 
     if _MOCR_MODEL is None:
         print("⏳ [Init] Đang nạp mô hình MangaOCR vào bộ nhớ...")
-        _MOCR_MODEL = MangaOcr()
+        try:
+            _MOCR_MODEL = MangaOcr()
+        except Exception:
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            os.environ["TRANSFORMERS_OFFLINE"] = "1"
+            _MOCR_MODEL = MangaOcr()
 
     return _YOLO_MODEL, _MOCR_MODEL
 
@@ -113,6 +118,101 @@ def _filter_overlapping_boxes(boxes_with_conf: list[tuple]) -> list[list[int]]:
     return kept_boxes
 
 
+def _is_ellipsis_only(text: str) -> bool:
+    stripped = text.strip()
+    return not stripped or all(ch in ".．…・ー—~〜!！?？ " for ch in stripped)
+
+
+def prepare_crop_for_ocr(pil_crop: Image.Image) -> Image.Image:
+    """
+    Tách sạch nhiễu tranh/tóc bên ngoài bóng thoại trắng, cắt sát (Tight-Crop) vào vùng mực chữ thực tế
+    (+14px đệm trắng) và kéo tương phản cho ảnh chụp màn hình mờ để bộ mã hóa ViT 224x224 của MangaOCR
+    đọc chính xác tối đa.
+    """
+    try:
+        import cv2
+        import numpy as np
+
+        rgb = np.array(pil_crop.convert("RGB"))
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        h, w = gray.shape[:2]
+        if h < 16 or w < 16:
+            return pil_crop
+
+        _, wb = cv2.threshold(gray, 220, 255, cv2.THRESH_BINARY)
+        num_l, labels, stats, _ = cv2.connectedComponentsWithStats(wb, connectivity=8)
+        best_idx = -1
+        best_score = 0.0
+        # Ưu tiên vùng trắng bao quanh tâm bóng thoại (tránh chọn nhầm nền trắng bên ngoài viền bóng thoại!)
+        cy, cx = h // 2, w // 2
+        center_win = labels[max(0, cy - h // 5) : min(h, cy + h // 5 + 1), max(0, cx - w // 5) : min(w, cx + w // 5 + 1)]
+        center_ids = set(int(v) for v in np.unique(center_win) if v > 0)
+
+        for idx in range(1, num_l):
+            bx, by, bw, bh, area = stats[idx]
+            if area < (h * w * 0.14):
+                continue
+            if center_ids and idx not in center_ids:
+                continue
+            dist = np.hypot((bx + bw / 2.0) - (w / 2.0), (by + bh / 2.0) - (h / 2.0))
+            score = area / (dist + 10.0)
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+
+        if best_idx != -1:
+            comp = np.uint8(labels == best_idx) * 255
+            contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            hull = np.zeros_like(comp)
+            cv2.drawContours(hull, contours, -1, 255, thickness=cv2.FILLED)
+            hull_eroded = cv2.erode(hull, np.ones((3, 3), np.uint8), iterations=2)
+            if np.count_nonzero(hull_eroded) >= (h * w * 0.08) and hull_eroded[cy, cx] > 0:
+                clean_g = np.where(hull_eroded > 0, gray, 255).astype(np.uint8)
+                if np.count_nonzero(clean_g < 185) >= 12:
+                    ys, xs = np.where(clean_g < 220)
+                    if xs.size >= 10:
+                        pad = 14
+                        y1 = max(0, int(ys.min()) - pad)
+                        y2 = min(h, int(ys.max()) + pad + 1)
+                        x1 = max(0, int(xs.min()) - pad)
+                        x2 = min(w, int(xs.max()) + pad + 1)
+                        if (x2 - x1) >= 14 and (y2 - y1) >= 14:
+                            clean_g = clean_g[y1:y2, x1:x2]
+                else:
+                    clean_g = gray
+            else:
+                clean_g = gray
+        else:
+            clean_g = gray
+
+        p2, p92 = float(np.percentile(clean_g, 2)), float(np.percentile(clean_g, 92))
+        if p92 > 210.0 and p2 > 42.0 and (p92 - p2) > 20.0:
+            clean_g = np.clip(
+                (clean_g.astype(np.float32) - p2) * (255.0 / (p92 - p2)),
+                0,
+                255,
+            ).astype(np.uint8)
+
+        return Image.fromarray(clean_g).convert("RGB")
+    except Exception:
+        return pil_crop
+
+
+def _is_blank_hallucination(text: str) -> bool:
+    return _is_ellipsis_only(text) or text.strip() in ("そういえば、", "そういえば")
+
+
+def run_smart_mocr(mocr, pil_crop: Image.Image) -> str:
+    """Chạy MangaOCR trên ảnh đã tách nhiễu + cắt sát chữ, fallback về ảnh thô nếu cần."""
+    enhanced_crop = prepare_crop_for_ocr(pil_crop)
+    text = mocr(enhanced_crop).strip()
+    if _is_blank_hallucination(text) and enhanced_crop is not pil_crop:
+        raw_text = mocr(pil_crop).strip()
+        if not _is_blank_hallucination(raw_text):
+            return raw_text
+    return text
+
+
 def _contains_japanese_or_dialogue(text: str) -> bool:
     """Kiểm tra chuỗi OCR có chứa ký tự chữ Nhật (Hiragana/Katakana/Kanji) hoặc chữ cái/số hợp lệ."""
     for ch in text:
@@ -141,14 +241,19 @@ def extract_manga_text(image_path: str, yolo_weight_path: str = DEFAULT_YOLO_WEI
     print(f"🔍 Đang quét YOLO + MangaOCR trên ảnh: {os.path.basename(image_path)} ({w_img}x{h_img})")
 
     results = yolo_model(img, conf=0.20, verbose=False)
-    raw_candidates = []
+    all_candidates = []
 
     for r in results:
         for box in r.boxes:
             if int(box.cls[0]) == 1:  # Chỉ lấy text_bubble
                 x1, y1, x2, y2 = map(int, box.xyxy[0])
                 conf = float(box.conf[0]) if box.conf is not None else 1.0
-                raw_candidates.append((x1, y1, x2, y2, conf))
+                all_candidates.append((x1, y1, x2, y2, conf))
+
+    # Nếu là trang truyện đầy đủ có nhiều bóng thoại rõ ràng (>= 4 box conf >= 0.40),
+    # tự động lọc bỏ các box nhiễu conf thấp (váy caro, tóc, khuôn mặt); còn đoạn cắt nhỏ vẫn giữ ngưỡng 0.20.
+    high_conf_candidates = [b for b in all_candidates if b[4] >= 0.40]
+    raw_candidates = high_conf_candidates if len(high_conf_candidates) >= 4 else all_candidates
 
     # Lượt 2 (Multi-Scale White Padding): Khi người dùng cắt 1 đoạn nhỏ trong trang khiến bóng thoại quá lớn sát mép
     if not raw_candidates:
@@ -190,7 +295,7 @@ def extract_manga_text(image_path: str, yolo_weight_path: str = DEFAULT_YOLO_WEI
 
     for x1, y1, x2, y2 in clean_bboxes:
         cropped_bubble = img.crop((x1, y1, x2, y2))
-        japanese_text = mocr(cropped_bubble).strip()
+        japanese_text = run_smart_mocr(mocr, cropped_bubble)
         if not japanese_text:
             continue
 
