@@ -1,0 +1,53 @@
+{
+  "dataset": "Manga109 (20 validation double-pages for speed; 37 ground-truth speech bubbles / 2 double-pages for CER)",
+  "ocr_accuracy_benchmark": {
+    "ground_truth_bubbles": 37,
+    "matched_bubbles": 37,
+    "ground_truth_characters": 466,
+    "matched_characters": 466,
+    "matched_edit_distance": 24,
+    "ocr_character_accuracy_on_detected_bubbles_pct": 94.85,
+    "end_to_end_character_accuracy_pct": 94.85,
+    "sample_mismatches": [
+      {
+        "page": "AisazuNihaIrarenai_144_145",
+        "gt": "じゃあマンションの入口まで送ってってやる",
+        "pred": "じゃあマンションの入口までってってや",
+        "edits": 2
+      },
+      {
+        "page": "AisazuNihaIrarenai_144_145",
+        "gt": "いらねーよここからじゃ星が見えないんだ屋上は立入り禁止だし",
+        "pred": "いらねーよここからじゃ",
+        "edits": 18
+      },
+      {
+        "page": "AisazuNihaIrarenai_144_145",
+        "gt": "なんか見たいのあるの?",
+        "pred": "けどなんか見たいのあるの?",
+        "edits": 2
+      },
+      {
+        "page": "AisazuNihaIrarenai_146_147",
+        "gt": "アルカスってなんなの?",
+        "pred": "アルカスっなんなの?",
+        "edits": 1
+      },
+      {
+        "page": "AisazuNihaIrarenai_146_147",
+        "gt": "大ぐま座があるんだ",
+        "pred": "!大ぐま座があるんだ",
+        "edits": 1
+      }
+    ]
+  },
+  "processing_speed_benchmark": {
+    "validation_pages_tested": 20,
+    "avg_bubbles_per_page": 14.6,
+    "phase1_detect_and_ocr_sec_mean": 3.05,
+    "phase2_inpaint_and_typeset_sec_mean": 1.91,
+    "total_local_pipeline_sec_mean": 4.96,
+    "total_local_pipeline_sec_max": 12.62,
+    "estimated_with_batch_cloud_api_sec_mean": 6.36
+  }
+}
