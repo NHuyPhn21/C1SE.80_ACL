@@ -734,7 +734,25 @@ export function ReviewScreen({
             Math.max(y1 + 4, Math.min(imageSize.height, Math.round(point.y))),
           ];
     try {
-      await updateBubble(region.id, { bbox: nextBbox });
+      const updated = await updateBubble(region.id, { bbox: nextBbox });
+      setChapter((current) =>
+        current
+          ? {
+              ...current,
+              pages: current.pages.map((item) =>
+                item.id === page.id
+                  ? {
+                      ...item,
+                      regions: item.regions.map((r) => (r.id === region.id ? updated : r)),
+                    }
+                  : item,
+              ),
+            }
+          : current,
+      );
+      if (updated.original_text && updated.original_text !== region.original_text) {
+        setNotice(`Updated Bubble #${region.id} OCR text after box adjustment.`);
+      }
     } catch (requestError) {
       setError(
         requestError instanceof Error ? requestError.message : "Unable to save bubble position.",

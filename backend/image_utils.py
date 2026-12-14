@@ -45,7 +45,8 @@ def _extract_roi_text_mask(roi: np.ndarray) -> np.ndarray:
     combined_mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
 
     # --- BƯỚC 1: XÁC ĐỊNH ĐƯỜNG VIỀN BÓNG THOẠI, KHUNG TRANH & NÉT VẼ XUYÊN BIÊN CẦN BẢO VỆ ---
-    _, dark_strict = cv2.threshold(roi, 215, 255, cv2.THRESH_BINARY_INV)
+    # Dùng ngưỡng 232 (thay vì 215) để không làm đứt đoạn các nét vẽ viền bóng thoại mảnh màu xám nhạt do nén JPEG
+    _, dark_strict = cv2.threshold(roi, 232, 255, cv2.THRESH_BINARY_INV)
     num_d, labels_d, stats_d, _ = cv2.connectedComponentsWithStats(dark_strict, connectivity=8)
 
     structural_art = np.zeros_like(dark_strict)
@@ -66,15 +67,78 @@ def _extract_roi_text_mask(roi: np.ndarray) -> np.ndarray:
         span_h = h / float(roi_h)
         span_max = max(span_w, span_h)
 
-        # Đường viền bóng thoại, khung panel, mái tóc hoặc mảng đen lớn chạm mép khung cắt
+        # Phát hiện đường viền bóng thoại nằm lọt lòng trong bbox (kể cả bóng thoại tròn lơ lửng có nét mảnh bị đứt 1-5px do nén JPEG):
+        # Viền bóng thoại trải rộng (span >= 0.36), nét mảnh (fill_density thấp), rỗng ở vùng tâm và bao quanh khoang trắng lớn.
+        is_closed_bubble_outline = False
+        is_truly_closed_loop = False
+        filled_sub = None
+        if (w * h >= roi_area * 0.14) or (span_w >= 0.36 and span_h >= 0.36):
+            comp_sub = np.uint8(labels_d[y : y + h, x : x + w] == idx) * 255
+            fill_density = area / float(max(1, w * h))
+            # Hàn nhẹ khe hở 1-6px trên viền mảnh để đo chuẩn diện tích khoang trắng bên trong
+            bridged = cv2.morphologyEx(
+                comp_sub,
+                cv2.MORPH_CLOSE,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+            )
+            cnts_sub, _ = cv2.findContours(bridged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if cnts_sub:
+                filled_sub = np.zeros_like(bridged)
+                cv2.drawContours(filled_sub, cnts_sub, -1, 255, thickness=cv2.FILLED)
+                filled_area = int(np.count_nonzero(filled_sub))
+                bridged_ink = int(np.count_nonzero(bridged))
+                enclosed_hole = max(0, filled_area - bridged_ink)
+                if (
+                    enclosed_hole >= max(100, int(roi_area * 0.08))
+                    and enclosed_hole >= area * 1.4
+                    and fill_density <= 0.26
+                ):
+                    is_closed_bubble_outline = True
+                    is_truly_closed_loop = True
+
+            # Dự phòng cho viền bóng thoại hở miệng lớn (hình chữ C/U quanh thoại): rộng nhưng rỗng ở chính giữa
+            if not is_closed_bubble_outline and span_w >= 0.44 and span_h >= 0.44 and fill_density <= 0.15:
+                cy1, cy2 = h // 4, max(h // 4 + 1, (3 * h) // 4)
+                cx1, cx2 = w // 4, max(w // 4 + 1, (3 * w) // 4)
+                center_box_area = max(1, (cy2 - cy1) * (cx2 - cx1))
+                center_ink = int(np.count_nonzero(comp_sub[cy1:cy2, cx1:cx2]))
+                if (center_ink / float(center_box_area)) <= 0.05:
+                    is_closed_bubble_outline = True
+
+        # Đường viền bóng thoại, khung panel (kể cả góc chéo / cung tròn bóng lân cận chạm mép bbox), mái tóc hoặc mảng đen lớn
         is_border_or_frame = (
-            (border_touches >= 2 and (span_max > 0.30 or area > roi_area * 0.03))
-            or (border_touches == 1 and (span_max > 0.48 or area > roi_area * 0.06))
+            is_closed_bubble_outline
+            or (border_touches >= 2 and (span_max > 0.12 or area > roi_area * 0.008))
+            or (border_touches == 1 and (span_max > 0.24 or area > roi_area * 0.03))
             or (span_w > 0.86 and span_h > 0.86)
             or (area > roi_area * 0.32)
         )
         if is_border_or_frame:
-            structural_art[labels_d == idx] = 255
+            if is_truly_closed_loop and filled_sub is not None:
+                # Lùi sâu 7px từ biên ngoài vào lòng bóng để chữ chạm mặt trong viền (như '送', 'る' ở ô 6)
+                # bị xóa sạch mà phép dilate 3px không bao giờ ăn lẹm ra vỏ viền bóng thoại!
+                inner_core = cv2.erode(
+                    filled_sub,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)),
+                    iterations=1,
+                )
+                # Protect 4px rim along ROI borders so touching panel frame lines are never eroded
+                if border_touches > 0:
+                    inner_core[:4, :] = 0
+                    inner_core[-4:, :] = 0
+                    inner_core[:, :4] = 0
+                    inner_core[:, -4:] = 0
+                outer_shell = cv2.bitwise_and(comp_sub, cv2.bitwise_not(inner_core))
+                structural_art[y : y + h, x : x + w] = cv2.bitwise_or(
+                    structural_art[y : y + h, x : x + w], outer_shell
+                )
+                inward_touching_text = cv2.bitwise_and(comp_sub, inner_core)
+                if np.any(inward_touching_text):
+                    detached_white_text[y : y + h, x : x + w] = cv2.bitwise_or(
+                        detached_white_text[y : y + h, x : x + w], inward_touching_text
+                    )
+            else:
+                structural_art[labels_d == idx] = 255
             continue
 
         # Cụm mực nằm hoàn toàn bên trong khung (border_touches == 0) -> kiểm tra nền xung quanh
@@ -117,15 +181,33 @@ def _extract_roi_text_mask(roi: np.ndarray) -> np.ndarray:
 
     if num_w > 1:
         center_lbl = labels_w[cy, cx]
-        if center_lbl != 0 and stats_w[center_lbl, cv2.CC_STAT_AREA] >= roi_area * 0.16:
+        # Nếu đúng điểm tâm (cx, cy) trùng vào nét mực chữ đen (== 0), quét lân cận bán kính 8px quanh tâm
+        # để bắt đúng lòng trắng bên trong bóng thoại thay vì chọn nhầm nền trắng bên ngoài bóng thoại!
+        if center_lbl == 0:
+            win_r = min(10, max(3, min(roi_w, roi_h) // 8))
+            patch_lbls = labels_w[max(0, cy - win_r) : min(roi_h, cy + win_r + 1), max(0, cx - win_r) : min(roi_w, cx + win_r + 1)]
+            cand_ids = [int(v) for v in np.unique(patch_lbls) if v > 0 and stats_w[int(v), cv2.CC_STAT_AREA] >= roi_area * 0.08]
+            if cand_ids:
+                # Ưu tiên khoang trắng không chạm cả 4 cạnh ngoài của ROI (lòng trong của bóng thoại khép kín)
+                def _interior_priority(cid: int) -> tuple[int, int]:
+                    bx, by, bw, bh, area_c = stats_w[cid]
+                    touches = int(bx <= 0) + int(by <= 0) + int(bx + bw >= roi_w) + int(by + bh >= roi_h)
+                    return (-touches, int(area_c))
+
+                center_lbl = max(cand_ids, key=_interior_priority)
+
+        if center_lbl != 0 and stats_w[center_lbl, cv2.CC_STAT_AREA] >= roi_area * 0.08:
             best_white = center_lbl
         else:
             best_score = 0.0
             for idx in range(1, num_w):
                 area = stats_w[idx, cv2.CC_STAT_AREA]
-                if area < roi_area * 0.15:
+                if area < roi_area * 0.12:
                     continue
                 bx, by, bw, bh, _ = stats_w[idx]
+                touches = int(bx <= 0) + int(by <= 0) + int(bx + bw >= roi_w) + int(by + bh >= roi_h)
+                if touches == 4 and num_w > 2:
+                    continue
                 dist = np.hypot((bx + bw / 2.0) - cx, (by + bh / 2.0) - cy)
                 score = area / (dist + 12.0)
                 if score > best_score:
