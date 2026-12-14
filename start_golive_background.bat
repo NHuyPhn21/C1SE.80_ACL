@@ -40,20 +40,19 @@ if not exist "frontend\dist\index.html" (
     call npm --prefix frontend run build
 )
 
-REM Stop previous background tunnel if any
-taskkill /F /IM ngrok.exe >nul 2>nul
-
-REM Start Backend hidden if port 5000 is not already listening
-netstat -ano | findstr ":5000 " | findstr "LISTENING" >nul 2>nul
-if errorlevel 1 (
-    set "PY_EXE=python"
-    if exist "venv\Scripts\python.exe" set "PY_EXE=%~dp0venv\Scripts\python.exe"
-    echo [*] Dang bat ngam ACL Backend Server tren cong 5000...
-    powershell -NoProfile -Command "Start-Process -FilePath '!PY_EXE!' -ArgumentList '-m','uvicorn','fastapi_app:app','--host','127.0.0.1','--port','5000' -WorkingDirectory '%~dp0' -WindowStyle Hidden"
-    timeout /t 3 /nobreak >nul
-) else (
-    echo [OK] Backend cong 5000 dang chay san.
+REM Stop previous background tunnel and ALL stale uvicorn/fastapi_app processes so latest code always loads
+taskkill /F /T /IM ngrok.exe >nul 2>nul
+powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'fastapi_app' -or $_.CommandLine -match 'uvicorn' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>nul
+for /f "tokens=5" %%P in ('netstat -ano ^| findstr ":5000 " ^| findstr "LISTENING"') do (
+    taskkill /F /T /PID %%P >nul 2>nul
 )
+timeout /t 2 /nobreak >nul
+
+set "PY_EXE=python"
+if exist "venv\Scripts\python.exe" set "PY_EXE=%~dp0venv\Scripts\python.exe"
+echo [*] Dang khoi dong lai ACL Backend Server tren cong 5000...
+powershell -NoProfile -Command "Start-Process -FilePath '!PY_EXE!' -ArgumentList '-m','uvicorn','fastapi_app:app','--reload','--host','127.0.0.1','--port','5000' -WorkingDirectory '%~dp0' -WindowStyle Hidden"
+timeout /t 3 /nobreak >nul
 
 REM Start Ngrok hidden in background
 echo [*] Dang bat ngam duong truyen HTTPS co dinh...

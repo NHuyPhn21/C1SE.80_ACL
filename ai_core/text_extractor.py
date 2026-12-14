@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 from PIL import Image
 
@@ -165,7 +166,7 @@ def prepare_crop_for_ocr(pil_crop: Image.Image) -> Image.Image:
             contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             hull = np.zeros_like(comp)
             cv2.drawContours(hull, contours, -1, 255, thickness=cv2.FILLED)
-            hull_eroded = cv2.erode(hull, np.ones((3, 3), np.uint8), iterations=2)
+            hull_eroded = cv2.erode(hull, np.ones((2, 2), np.uint8), iterations=1)
             if np.count_nonzero(hull_eroded) >= (h * w * 0.08) and hull_eroded[cy, cx] > 0:
                 clean_g = np.where(hull_eroded > 0, gray, 255).astype(np.uint8)
                 if np.count_nonzero(clean_g < 185) >= 12:
@@ -202,15 +203,157 @@ def _is_blank_hallucination(text: str) -> bool:
     return _is_ellipsis_only(text) or text.strip() in ("そういえば、", "そういえば")
 
 
+def _count_ja_chars(text: str) -> int:
+    return sum(
+        1
+        for ch in text
+        if (0x3040 <= ord(ch) <= 0x30FF) or (0x4E00 <= ord(ch) <= 0x9FFF) or (0x3400 <= ord(ch) <= 0x4DBF)
+    )
+
+
+def crop_bubble_exclusive(
+    pil_img: Image.Image,
+    target_bbox: list[int] | tuple[int, int, int, int],
+    other_bboxes: list[list[int]] | None = None,
+    pad_px: int = 3,
+) -> Image.Image:
+    """
+    Cắt ảnh một bóng thoại để đưa vào MangaOCR, đồng thời tự động che trắng (Voronoi partition)
+    phần chữ thuộc về bóng thoại lân cận khi 2 bóng thoại dính liền nhau (conjoined bubbles như ô 9 & 13, 11 & 18)
+    có khung chữ nhật chồng lấn góc lên nhau -> triệt tiêu hiện tượng đọc và dịch lặp câu!
+    """
+    import numpy as np
+
+    w_img, h_img = pil_img.size
+    x1, y1, x2, y2 = map(int, target_bbox[:4])
+    px1 = max(0, min(w_img - 1, x1 - pad_px))
+    py1 = max(0, min(h_img - 1, y1 - pad_px))
+    px2 = max(px1 + 1, min(w_img, x2 + pad_px))
+    py2 = max(py1 + 1, min(h_img, y2 + pad_px))
+
+    crop = pil_img.crop((px1, py1, px2, py2)).convert("RGB")
+    if not other_bboxes:
+        return crop
+
+    arr = np.array(crop)
+    cxi = (x1 + x2) / 2.0
+    cyi = (y1 + y2) / 2.0
+    rxi = max(8.0, (x2 - x1) / 2.0)
+    ryi = max(8.0, (y2 - y1) / 2.0)
+
+    modified = False
+    for ob in other_bboxes:
+        ox1, oy1, ox2, oy2 = map(int, ob[:4])
+        if abs(ox1 - x1) + abs(oy1 - y1) + abs(ox2 - x2) + abs(oy2 - y2) <= 4:
+            continue
+        ix1 = max(px1, ox1)
+        iy1 = max(py1, oy1)
+        ix2 = min(px2, ox2)
+        iy2 = min(py2, oy2)
+        if ix2 <= ix1 or iy2 <= iy1:
+            continue
+
+        cxj = (ox1 + ox2) / 2.0
+        cyj = (oy1 + oy2) / 2.0
+        rxj = max(8.0, (ox2 - ox1) / 2.0)
+        ryj = max(8.0, (oy2 - oy1) / 2.0)
+
+        gx = np.arange(ix1, ix2, dtype=np.float32)[None, :]
+        gy = np.arange(iy1, iy2, dtype=np.float32)[:, None]
+        di = ((gx - cxi) / rxi) ** 2 + ((gy - cyi) / ryi) ** 2
+        dj = ((gx - cxj) / rxj) ** 2 + ((gy - cyj) / ryj) ** 2
+        # Lùi nhẹ ranh giới giao thoa (0.82) để cắt sạch rìa nét chữ của bóng bên cạnh lấn qua vùng chồng lấp
+        belongs_to_other = (dj * 0.82) < di
+        if np.any(belongs_to_other):
+            sub = arr[iy1 - py1 : iy2 - py1, ix1 - px1 : ix2 - px1]
+            sub[belongs_to_other] = 255
+            modified = True
+
+    return Image.fromarray(arr) if modified else crop
+
+
+def deduplicate_overlapping_texts(
+    items: list[tuple[list[int], str]],
+) -> list[str]:
+    """
+    Hậu kiểm chống lặp câu cho các cặp bóng thoại dính liền nhau có bbox giao nhau:
+    Nếu câu ngắn (hoặc đoạn đầu/cuối >= 4 chữ Nhật) bị đọc lặp vào bóng thoại dài hơn bên cạnh,
+    tự động cắt bỏ phần bị tràn lặp đó.
+    """
+    texts = [t.strip() for _, t in items]
+    n = len(items)
+    for i in range(n):
+        xi1, yi1, xi2, yi2 = items[i][0][:4]
+        for j in range(i + 1, n):
+            xj1, yj1, xj2, yj2 = items[j][0][:4]
+            if min(xi2, xj2) <= max(xi1, xj1) - 6 or min(yi2, yj2) <= max(yi1, yj1) - 6:
+                continue
+            ti, tj = texts[i], texts[j]
+            if not ti or not tj:
+                continue
+            # Sắp chỉ số long_idx / short_idx
+            if len(ti) >= len(tj):
+                l_idx, s_idx = i, j
+            else:
+                l_idx, s_idx = j, i
+            t_long, t_short = texts[l_idx], texts[s_idx]
+            if _count_ja_chars(t_short) >= 4 and t_short in t_long and _count_ja_chars(t_long) >= _count_ja_chars(t_short) + 2:
+                trimmed = t_long.replace(t_short, "", 1).strip()
+                if _count_ja_chars(trimmed) >= 2:
+                    texts[l_idx] = trimmed
+                    continue
+            # Kiểm tra chồng lấp đuôi - đầu hoặc đầu - đuôi (>= 4 ký tự chữ Nhật)
+            max_k = min(len(t_long), len(t_short))
+            for k in range(max_k, 3, -1):
+                if t_long.endswith(t_short[:k]) and _count_ja_chars(t_short[:k]) >= 4:
+                    cand = t_long[:-k].strip()
+                    if _count_ja_chars(cand) >= 2:
+                        texts[l_idx] = cand
+                        break
+                if t_short.endswith(t_long[:k]) and _count_ja_chars(t_long[:k]) >= 4:
+                    cand = t_long[k:].strip()
+                    if _count_ja_chars(cand) >= 2:
+                        texts[l_idx] = cand
+                        break
+            else:
+                # Hậu kiểm mềm: Nếu sau dấu ngắt câu ('…', '．．．', '？', '！') ở cuối câu của 1 bóng
+                # còn sót mảnh chữ vụn (>= 3 ký tự) mà >= 75% ký tự của mảnh đó nằm trong bóng kế bên giao nhau
+                # (VD: 'え？いいけど．．．なん見た' giao với 'けどなんか見たいのあるの？') -> cắt sạch mảnh tràn!
+                for idx_a, idx_b in ((i, j), (j, i)):
+                    ta, tb = texts[idx_a], texts[idx_b]
+                    m_tail = re.search(r"([…．.？！?!]+)\s*([^\s…．.？！?!]{2,10})$", ta)
+                    if m_tail:
+                        frag = m_tail.group(2)
+                        ja_frag = [c for c in frag if _count_ja_chars(c) > 0]
+                        if len(ja_frag) >= 3:
+                            hit = sum(1 for c in ja_frag if c in tb)
+                            if hit / float(len(ja_frag)) >= 0.75 and _count_ja_chars(ta[: m_tail.start(2)]) >= 2:
+                                texts[idx_a] = ta[: m_tail.end(1)].strip()
+    return texts
+
+
 def run_smart_mocr(mocr, pil_crop: Image.Image) -> str:
-    """Chạy MangaOCR trên ảnh đã tách nhiễu + cắt sát chữ, fallback về ảnh thô nếu cần."""
+    """
+    Chạy MangaOCR kết hợp đối chiếu ảnh gốc và ảnh tách nền để không bao giờ bị ăn mất
+    ký tự nằm sát viền bóng thoại (ví dụ chữ 'る' cuối câu '送ってってやる' hoặc 'て' trong 'アルカスって').
+    """
     enhanced_crop = prepare_crop_for_ocr(pil_crop)
-    text = mocr(enhanced_crop).strip()
-    if _is_blank_hallucination(text) and enhanced_crop is not pil_crop:
-        raw_text = mocr(pil_crop).strip()
-        if not _is_blank_hallucination(raw_text):
-            return raw_text
-    return text
+    enh_text = mocr(enhanced_crop).strip()
+    if enhanced_crop is pil_crop:
+        return enh_text
+
+    raw_text = mocr(pil_crop).strip()
+    if _is_blank_hallucination(enh_text) and not _is_blank_hallucination(raw_text):
+        return raw_text
+    if not _is_blank_hallucination(raw_text):
+        enh_ja = _count_ja_chars(enh_text)
+        raw_ja = _count_ja_chars(raw_text)
+        # Nếu ảnh tách viền làm cụt mất 1-3 chữ sát mép bóng thoại so với ảnh gốc (nhưng cùng câu thoại)
+        if raw_ja > enh_ja and (raw_ja - enh_ja) <= 4 and enh_ja >= 2:
+            shared = sum(1 for ch in set(enh_text) if ch in raw_text)
+            if shared >= max(2, int(len(set(enh_text)) * 0.65)):
+                return raw_text
+    return enh_text
 
 
 def _contains_japanese_or_dialogue(text: str) -> bool:
@@ -293,9 +436,17 @@ def extract_manga_text(image_path: str, yolo_weight_path: str = DEFAULT_YOLO_WEI
     extracted_data = []
     seen_texts_nearby = []
 
+    raw_extracted: list[tuple[list[int], str]] = []
     for x1, y1, x2, y2 in clean_bboxes:
-        cropped_bubble = img.crop((x1, y1, x2, y2))
+        cropped_bubble = crop_bubble_exclusive(img, [x1, y1, x2, y2], clean_bboxes, pad_px=3)
         japanese_text = run_smart_mocr(mocr, cropped_bubble)
+        if not japanese_text:
+            continue
+        raw_extracted.append(([x1, y1, x2, y2], japanese_text))
+
+    deduped_texts = deduplicate_overlapping_texts(raw_extracted)
+
+    for (x1, y1, x2, y2), japanese_text in zip((b for b, _ in raw_extracted), deduped_texts):
         if not japanese_text:
             continue
 

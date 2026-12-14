@@ -1316,17 +1316,27 @@ def rerun_page_ocr(page_id: int) -> dict:
             raise HTTPException(status_code=404, detail="Original page image not found")
 
         from PIL import Image
-        from ai_core.text_extractor import get_ai_models, run_smart_mocr
+        from ai_core.text_extractor import (
+            crop_bubble_exclusive,
+            deduplicate_overlapping_texts,
+            get_ai_models,
+            run_smart_mocr,
+        )
 
         _, mocr = get_ai_models()
         image = Image.open(image_path).convert("RGB")
-        for region in page.text_regions:
-            if region.original_text.strip():
-                continue
-            x1, y1, x2, y2 = json.loads(region.bbox_json)
-            crop = image.crop((x1, y1, x2, y2))
-            region.original_text = run_smart_mocr(mocr, crop)
-            region.translated_text = ""
+        all_bboxes = [json.loads(r.bbox_json)[:4] for r in page.text_regions]
+        ocr_pairs: list[tuple[list[int], str]] = []
+        for region, r_box in zip(page.text_regions, all_bboxes):
+            crop = crop_bubble_exclusive(image, r_box, all_bboxes, pad_px=2)
+            fresh_ocr = run_smart_mocr(mocr, crop)
+            ocr_pairs.append((r_box, fresh_ocr or region.original_text))
+
+        deduped = deduplicate_overlapping_texts(ocr_pairs)
+        for region, clean_txt in zip(page.text_regions, deduped):
+            if clean_txt:
+                region.original_text = clean_txt
+                region.translated_text = ""
         db.commit()
         db.refresh(page)
         return _serialize_page(page)
@@ -1369,6 +1379,43 @@ def update_bubble(region_id: int, request: BubbleUpdateRequest) -> dict:
             region.translated_text = request.translated_text.strip()
         if request.bbox is not None:
             region.bbox_json = json.dumps(request.bbox)
+            # Khi kéo / thu phóng lại khung bóng thoại trong Review Studio (tách bóng thoại đôi hoặc mở rộng lấy chữ bị cụt),
+            # tự động quét lại MangaOCR theo đúng tọa độ khung mới để cập nhật ngay chữ tiếng Nhật!
+            if (
+                request.translated_text is None
+                and request.font_size is None
+                and request.alignment is None
+                and region.page
+                and region.page.original_path
+            ):
+                image_path = Path(resolve_project_path(region.page.original_path))
+                if image_path.is_file():
+                    try:
+                        from PIL import Image
+                        from ai_core.text_extractor import (
+                            crop_bubble_exclusive,
+                            get_ai_models,
+                            run_smart_mocr,
+                        )
+
+                        x1, y1, x2, y2 = request.bbox
+                        other_boxes = [
+                            json.loads(r.bbox_json)[:4]
+                            for r in region.page.text_regions
+                            if r.id != region.id
+                        ]
+                        _, mocr = get_ai_models()
+                        with Image.open(image_path) as raw_img:
+                            rgb_img = raw_img.convert("RGB")
+                            if (x2 - x1) >= 12 and (y2 - y1) >= 12:
+                                excl_crop = crop_bubble_exclusive(
+                                    rgb_img, [x1, y1, x2, y2], other_boxes, pad_px=2
+                                )
+                                fresh_ocr = run_smart_mocr(mocr, excl_crop)
+                                if fresh_ocr:
+                                    region.original_text = fresh_ocr
+                    except Exception:
+                        pass
         if request.font_size is not None:
             region.font_size = request.font_size
         if request.alignment is not None:
@@ -1405,16 +1452,20 @@ def create_bubble(
             if image_path.is_file():
                 try:
                     from PIL import Image
-                    from ai_core.text_extractor import get_ai_models, run_smart_mocr
+                    from ai_core.text_extractor import (
+                        crop_bubble_exclusive,
+                        get_ai_models,
+                        run_smart_mocr,
+                    )
 
+                    other_boxes = [json.loads(r.bbox_json)[:4] for r in page.text_regions]
                     _, mocr = get_ai_models()
                     with Image.open(image_path) as raw_img:
                         rgb_img = raw_img.convert("RGB")
-                        cx1 = max(0, min(rgb_img.width - 1, int(x1)))
-                        cy1 = max(0, min(rgb_img.height - 1, int(y1)))
-                        cx2 = max(cx1 + 1, min(rgb_img.width, int(x2)))
-                        cy2 = max(cy1 + 1, min(rgb_img.height, int(y2)))
-                        ocr_text = run_smart_mocr(mocr, rgb_img.crop((cx1, cy1, cx2, cy2)))
+                        excl_crop = crop_bubble_exclusive(
+                            rgb_img, [x1, y1, x2, y2], other_boxes, pad_px=2
+                        )
+                        ocr_text = run_smart_mocr(mocr, excl_crop)
                 except Exception:
                     ocr_text = ""
         region = TextRegion(
