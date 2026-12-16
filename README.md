@@ -8,7 +8,7 @@
 [![React](https://img.shields.io/badge/React_19-TypeScript_%2B_Vite-61DAFB?logo=react&logoColor=0F172A)](#2-kiến-trúc-hệ-thống--công-nghệ)
 [![YOLOv8n](https://img.shields.io/badge/YOLOv8n-94.65%25_mAP%400.50-047857)](#4-kết-quả-đánh-giá-thực-nghiệm-manga109-8020)
 [![MangaOCR](https://img.shields.io/badge/MangaOCR-94.85%25_Accuracy-0E7490)](#4-kết-quả-đánh-giá-thực-nghiệm-manga109-8020)
-[![Tests](https://img.shields.io/badge/QA-75_Manual_%2B_90_Pytest-2563EB)](#8-chạy-kiểm-thử-tự-động-automated-tests)
+[![Tests](https://img.shields.io/badge/QA-75_E2E_Cases_%2B_90_Pytest-2563EB)](#8-chạy-kiểm-thử-tự-động-automated-tests)
 
 - **Live HTTPS Demo:** https://cheddar-blatantly-rundown.ngrok-free.dev
 - **GitHub Repository:** https://github.com/NHuyPhn21/C1SE.80_ACL
@@ -99,7 +99,7 @@ Mọi thao tác trong dự án đều được kiểm tra phân quyền **đồn
 | **Đọc chữ Nhật (`MangaOCR`)** | `≥ 80%` | **94.85%** | Đúng `442 / 466` ký tự (`CER = 5.15%`) trên 37 bóng thoại kiểm thử độc lập |
 | **Tốc độ xử lý trung bình** | `< 30 s / trang` | **6.36 s / trang** | Nhanh gấp **4.7×** mục tiêu (`~3.1 s` OCR + `~1.9 s` tẩy/dàn + `~1.4 s` API) |
 | **Thời gian làm thủ công tiết kiệm** | `Tới 80%` | **~80%** | Pilot thực tế 2 trang đôi (37 bóng): giảm từ `~15 phút` xuống `~3 phút` |
-| **Kiểm thử chất lượng (QA)** | `100% Pass` | **75 / 75** & **90 / 90** | `75` kịch bản kiểm thử E2E thủ công + `90` bài kiểm thử tự động `Pytest` |
+| **Kiểm thử chất lượng (QA)** | `100% Pass` | **75 / 75** & **90 / 90** | `75` kịch bản chức năng/E2E (`73` tự động API & Playwright, `1` kiểm tra trực quan thủ công, `1` chờ tự động hóa) + `90` bài hồi quy `Pytest` |
 
 ---
 
