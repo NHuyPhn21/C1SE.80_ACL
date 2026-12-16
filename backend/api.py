@@ -97,6 +97,68 @@ def _ensure_chapter(db: Session, chapter_id: int | None) -> Chapter:
     return chapter
 
 
+def _resolve_user_id(http_request: Request | None = None, explicit_user_id: int | None = None) -> int | None:
+    if explicit_user_id is not None:
+        return explicit_user_id
+    if http_request is not None:
+        raw = http_request.headers.get("x-user-id")
+        if raw and raw.strip().isdigit():
+            return int(raw.strip())
+    return None
+
+
+def _get_user_project_role(project_id: int, user_id: int | None) -> str:
+    if user_id is None:
+        return "Viewer"
+    db = SessionLocal()
+    try:
+        project = db.query(Project).filter(Project.id == project_id).first()
+        if not project:
+            return "Viewer"
+        if project.owner_id == user_id:
+            return "Owner"
+        membership = db.query(ProjectMembership).filter(
+            ProjectMembership.project_id == project_id,
+            ProjectMembership.user_id == user_id,
+        ).first()
+        return membership.project_role if membership else "Viewer"
+    finally:
+        db.close()
+
+
+def _project_id_for_chapter(chapter_id: int | None) -> int | None:
+    if chapter_id is None:
+        return None
+    db = SessionLocal()
+    try:
+        ch = db.query(Chapter).filter(Chapter.id == chapter_id).first()
+        return ch.project_id if ch else None
+    finally:
+        db.close()
+
+
+def _project_id_for_page(page_id: int | None) -> int | None:
+    if page_id is None:
+        return None
+    db = SessionLocal()
+    try:
+        pg = db.query(ComicPage).filter(ComicPage.id == page_id).first()
+        return pg.chapter.project_id if (pg and pg.chapter) else None
+    finally:
+        db.close()
+
+
+def _project_id_for_region(region_id: int | None) -> int | None:
+    if region_id is None:
+        return None
+    db = SessionLocal()
+    try:
+        reg = db.query(TextRegion).filter(TextRegion.id == region_id).first()
+        return reg.page.chapter.project_id if (reg and reg.page and reg.page.chapter) else None
+    finally:
+        db.close()
+
+
 def _check_project_role(project_id: int, user_id: int | None, allowed_roles: tuple[str, ...]) -> None:
     if user_id is None:
         return
@@ -261,7 +323,7 @@ def _project_owner_id(project_id: int) -> int:
         db.close()
 
 
-def _serialize_project(summary) -> dict:
+def _serialize_project(summary, user_id: int | None = None) -> dict:
     return {
         "id": summary.id,
         "title": summary.title,
@@ -269,12 +331,13 @@ def _serialize_project(summary) -> dict:
         "total_pages": summary.total_pages,
         "completed_pages": summary.completed_pages,
         "progress_percent": summary.progress_percent,
+        "current_user_role": _get_user_project_role(summary.id, user_id),
     }
 
 
 @router.get("/projects")
 def list_projects(user_id: int) -> list[dict]:
-    return [_serialize_project(project) for project in WorkspaceService().list_projects(user_id)]
+    return [_serialize_project(project, user_id) for project in WorkspaceService().list_projects(user_id)]
 
 
 @router.post("/projects")
@@ -289,31 +352,37 @@ def create_project(user_id: int, request: ProjectCreateRequest) -> dict:
             project for project in WorkspaceService().list_projects(user_id)
             if project.id == project_id
         )
-        return _serialize_project(project)
+        return _serialize_project(project, user_id)
     except WorkspaceServiceError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.put("/projects/{project_id}")
-def update_project(project_id: int, request: ProjectUpdateRequest, user_id: int | None = None) -> dict:
-    _check_project_role(project_id, user_id, ("Owner", "Project Manager"))
+def update_project(
+    project_id: int,
+    request: ProjectUpdateRequest,
+    user_id: int | None = None,
+    http_request: Request = None,
+) -> dict:
+    caller_id = _resolve_user_id(http_request, user_id)
+    _check_project_role(project_id, caller_id, ("Owner", "Project Manager"))
     try:
         service = WorkspaceService()
         service.update_project(project_id, request.title, request.description)
         owner_id = _project_owner_id(project_id)
         summary = next(
-            item for item in service.list_projects(user_id if user_id is not None else owner_id)
+            item for item in service.list_projects(caller_id if caller_id is not None else owner_id)
             if item.id == project_id
         )
-        return _serialize_project(summary)
+        return _serialize_project(summary, caller_id)
     except WorkspaceServiceError as exc:
         status = 404 if "not found" in str(exc).lower() else 400
         raise HTTPException(status_code=status, detail=str(exc)) from exc
 
 
 @router.delete("/projects/{project_id}")
-def delete_project(project_id: int, user_id: int | None = None) -> dict:
-    _check_project_role(project_id, user_id, ("Owner",))
+def delete_project(project_id: int, user_id: int | None = None, http_request: Request = None) -> dict:
+    _check_project_role(project_id, _resolve_user_id(http_request, user_id), ("Owner",))
     try:
         stored_paths = WorkspaceService().delete_project(project_id)
     except WorkspaceServiceError as exc:
@@ -395,7 +464,13 @@ def update_project_member_role(
 
 
 @router.post("/projects/{project_id}/chapters")
-def create_chapter(project_id: int, request: ChapterCreateRequest) -> dict:
+def create_chapter(
+    project_id: int,
+    request: ChapterCreateRequest,
+    user_id: int | None = None,
+    http_request: Request = None,
+) -> dict:
+    _check_project_role(project_id, _resolve_user_id(http_request, user_id), ("Owner", "Project Manager"))
     db = SessionLocal()
     try:
         project = db.query(Project).filter(Project.id == project_id).first()
@@ -822,8 +897,13 @@ def list_project_chapters(project_id: int) -> list[dict]:
 
 
 @router.delete("/projects/{project_id}/chapters/{chapter_id}")
-def delete_project_chapter(project_id: int, chapter_id: int, user_id: int | None = None) -> dict[str, int | str]:
-    _check_project_role(project_id, user_id, ("Owner", "Project Manager"))
+def delete_project_chapter(
+    project_id: int,
+    chapter_id: int,
+    user_id: int | None = None,
+    http_request: Request = None,
+) -> dict[str, int | str]:
+    _check_project_role(project_id, _resolve_user_id(http_request, user_id), ("Owner", "Project Manager"))
     db = SessionLocal()
     try:
         chapter = db.query(Chapter).filter(
@@ -867,8 +947,12 @@ def delete_project_chapter(project_id: int, chapter_id: int, user_id: int | None
 
 
 @router.delete("/projects/{project_id}/data")
-def delete_project_data(project_id: int, user_id: int | None = None) -> dict[str, int | str]:
-    _check_project_role(project_id, user_id, ("Owner", "Project Manager"))
+def delete_project_data(
+    project_id: int,
+    user_id: int | None = None,
+    http_request: Request = None,
+) -> dict[str, int | str]:
+    _check_project_role(project_id, _resolve_user_id(http_request, user_id), ("Owner", "Project Manager"))
     db = SessionLocal()
     try:
         project = db.query(Project).filter(Project.id == project_id).first()
@@ -1032,7 +1116,13 @@ def stream_project_queue(project_id: int, chapter_id: int | None = None):
 
 
 @router.post("/projects/{project_id}/queue/start")
-def start_project_queue(project_id: int, request: QueueStartRequest) -> dict:
+def start_project_queue(
+    project_id: int,
+    request: QueueStartRequest,
+    user_id: int | None = None,
+    http_request: Request = None,
+) -> dict:
+    _check_project_role(project_id, _resolve_user_id(http_request, user_id), ("Owner", "Project Manager"))
     db = SessionLocal()
     try:
         chapter = db.query(Chapter).filter(
@@ -1075,7 +1165,13 @@ def start_project_queue(project_id: int, request: QueueStartRequest) -> dict:
 
 
 @router.get("/projects/{project_id}/queue/export")
-def export_project_queue(project_id: int, chapter_id: int | None = None):
+def export_project_queue(
+    project_id: int,
+    chapter_id: int | None = None,
+    user_id: int | None = None,
+    http_request: Request = None,
+):
+    _check_project_role(project_id, _resolve_user_id(http_request, user_id), ("Owner", "Project Manager", "Typesetter"))
     db = SessionLocal()
     try:
         project = db.query(Project).filter(Project.id == project_id).first()
@@ -1127,7 +1223,12 @@ async def upload_page(
     file: UploadFile = File(...),
     chapter_id: int | None = None,
     defer_ocr: bool = False,
+    user_id: int | None = None,
+    http_request: Request = None,
 ) -> dict:
+    pid = _project_id_for_chapter(chapter_id)
+    if pid is not None:
+        _check_project_role(pid, _resolve_user_id(http_request, user_id), ("Owner", "Project Manager"))
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in {".jpg", ".jpeg", ".png", ".webp"}:
         raise HTTPException(status_code=415, detail="Unsupported image format")
@@ -1208,7 +1309,14 @@ async def upload_page(
 
 
 @router.post("/translate")
-def translate_page(request: TranslationRequest) -> dict:
+def translate_page(
+    request: TranslationRequest,
+    user_id: int | None = None,
+    http_request: Request = None,
+) -> dict:
+    pid = _project_id_for_page(request.page_id)
+    if pid is not None:
+        _check_project_role(pid, _resolve_user_id(http_request, user_id), ("Owner", "Project Manager", "Translator"))
     db = SessionLocal()
     try:
         page = db.query(ComicPage).filter(ComicPage.id == request.page_id).first()
@@ -1305,7 +1413,14 @@ def translate_page(request: TranslationRequest) -> dict:
 
 
 @router.post("/pages/{page_id}/ocr")
-def rerun_page_ocr(page_id: int) -> dict:
+def rerun_page_ocr(
+    page_id: int,
+    user_id: int | None = None,
+    http_request: Request = None,
+) -> dict:
+    pid = _project_id_for_page(page_id)
+    if pid is not None:
+        _check_project_role(pid, _resolve_user_id(http_request, user_id), ("Owner", "Project Manager", "Translator"))
     db = SessionLocal()
     try:
         page = db.query(ComicPage).filter(ComicPage.id == page_id).first()
@@ -1369,7 +1484,15 @@ def get_chapter(chapter_id: int) -> dict:
 
 @router.put("/bubbles/{region_id}")
 @router.put("/update-bubble/{region_id}")
-def update_bubble(region_id: int, request: BubbleUpdateRequest) -> dict:
+def update_bubble(
+    region_id: int,
+    request: BubbleUpdateRequest,
+    user_id: int | None = None,
+    http_request: Request = None,
+) -> dict:
+    pid = _project_id_for_region(region_id)
+    if pid is not None:
+        _check_project_role(pid, _resolve_user_id(http_request, user_id), ("Owner", "Project Manager", "Translator"))
     db = SessionLocal()
     try:
         region = db.query(TextRegion).filter(TextRegion.id == region_id).first()
@@ -1437,7 +1560,12 @@ def create_bubble(
     page_id: int,
     request: BubbleCreateRequest,
     auto_ocr: bool = False,
+    user_id: int | None = None,
+    http_request: Request = None,
 ) -> dict:
+    pid = _project_id_for_page(page_id)
+    if pid is not None:
+        _check_project_role(pid, _resolve_user_id(http_request, user_id), ("Owner", "Project Manager", "Translator"))
     db = SessionLocal()
     try:
         page = db.query(ComicPage).filter(ComicPage.id == page_id).first()
@@ -1483,7 +1611,14 @@ def create_bubble(
 
 
 @router.post("/bubbles/restore")
-def restore_bubble(request: BubbleRestoreRequest) -> dict:
+def restore_bubble(
+    request: BubbleRestoreRequest,
+    user_id: int | None = None,
+    http_request: Request = None,
+) -> dict:
+    pid = _project_id_for_page(request.page_id)
+    if pid is not None:
+        _check_project_role(pid, _resolve_user_id(http_request, user_id), ("Owner", "Project Manager", "Translator"))
     db = SessionLocal()
     try:
         if db.query(TextRegion).filter(TextRegion.id == request.region_id).first():
@@ -1512,7 +1647,14 @@ def restore_bubble(request: BubbleRestoreRequest) -> dict:
 
 
 @router.delete("/bubbles/{region_id}")
-def delete_bubble(region_id: int) -> dict:
+def delete_bubble(
+    region_id: int,
+    user_id: int | None = None,
+    http_request: Request = None,
+) -> dict:
+    pid = _project_id_for_region(region_id)
+    if pid is not None:
+        _check_project_role(pid, _resolve_user_id(http_request, user_id), ("Owner", "Project Manager", "Translator"))
     db = SessionLocal()
     try:
         region = db.query(TextRegion).filter(TextRegion.id == region_id).first()
@@ -1535,7 +1677,15 @@ def delete_bubble(region_id: int) -> dict:
 
 
 @router.post("/pages/{page_id}/typeset")
-def typeset_page(page_id: int, request: TypesettingUpdateRequest) -> dict:
+def typeset_page(
+    page_id: int,
+    request: TypesettingUpdateRequest,
+    user_id: int | None = None,
+    http_request: Request = None,
+) -> dict:
+    pid = _project_id_for_page(page_id)
+    if pid is not None:
+        _check_project_role(pid, _resolve_user_id(http_request, user_id), ("Owner", "Project Manager", "Typesetter"))
     try:
         save_translation_and_render(
             page_id=page_id,
@@ -1569,8 +1719,16 @@ def _page_response(page_id: int) -> dict:
 
 
 @router.post("/pages/{page_id}/ocr-draft")
-def save_page_ocr_draft(page_id: int, request: OcrDraftRequest) -> dict:
+def save_page_ocr_draft(
+    page_id: int,
+    request: OcrDraftRequest,
+    user_id: int | None = None,
+    http_request: Request = None,
+) -> dict:
     """Save OCR corrections only (no translation / rendering)."""
+    pid = _project_id_for_page(page_id)
+    if pid is not None:
+        _check_project_role(pid, _resolve_user_id(http_request, user_id), ("Owner", "Project Manager", "Translator"))
     try:
         save_ocr_draft(page_id, request.regions)
     except ReviewServiceError as exc:

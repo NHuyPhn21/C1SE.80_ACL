@@ -4,7 +4,7 @@ export type LoginResponse = {
   user: { id: string; email: string; full_name: string; role: string };
   tokens: { access_token: string; refresh_token: string | null; expires_in: number | null };
 };
-export type ProjectSummary = { id: number; title: string; description: string; total_pages: number; completed_pages: number; progress_percent: number };
+export type ProjectSummary = { id: number; title: string; description: string; total_pages: number; completed_pages: number; progress_percent: number; current_user_role?: string };
 export type TeamMember = { user_id: number; name: string; email: string; role: string; is_owner: boolean };
 export type ChapterSummary = { id: number; project_id: number; chapter_number: number; chapter_name: string; pages: unknown[] };
 export type QueuePage = { id: number; page_number: number; filename: string; status: string; rendered: boolean };

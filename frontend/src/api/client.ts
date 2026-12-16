@@ -64,8 +64,21 @@ export const request = async <T>(
 ): Promise<T> => {
   let response: Response;
 
+  const headers = new Headers(init?.headers ?? undefined);
   try {
-    response = await fetch(url, init);
+    const rawAuth = localStorage.getItem("acl.auth");
+    if (rawAuth) {
+      const parsed = JSON.parse(rawAuth) as { user?: { id?: string | number } };
+      if (parsed?.user?.id !== undefined && parsed?.user?.id !== null && !headers.has("X-User-Id")) {
+        headers.set("X-User-Id", String(parsed.user.id));
+      }
+    }
+  } catch {
+    // Ignore malformed localStorage auth entry
+  }
+
+  try {
+    response = await fetch(url, { ...init, headers });
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") {
       throw new ApiRequestError("The request was cancelled or timed out.");
