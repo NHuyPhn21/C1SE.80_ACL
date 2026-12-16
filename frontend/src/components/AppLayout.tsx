@@ -99,7 +99,7 @@ export function AppLayout({
           <div className="sidebar-section">
             <span className="sidebar-section-label">Project Studio</span>
             <div className={`sidebar-project-pill ${activeProject ? "has-project" : ""}`}>
-              <small>{activeProject ? `Project #${String(activeProject.id).padStart(2, "0")}` : "No Project Selected"}</small>
+              <small>{activeProject ? `Project #${String(activeProject.id).padStart(2, "0")}${activeProject.current_user_role ? ` · ${activeProject.current_user_role}` : ""}` : "No Project Selected"}</small>
               <strong>{activeProject ? activeProject.title : "Choose a project"}</strong>
             </div>
             <nav className="dashboard-nav" aria-label="Project studio navigation">
