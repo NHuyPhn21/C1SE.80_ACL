@@ -56,6 +56,13 @@ const API_ORIGIN = import.meta.env.VITE_API_ORIGIN ?? "";
 
 type NavigateFn = (screen: ScreenName, project?: ProjectSummary) => void;
 
+const isOwnerRole = (role?: string) => !role || role === "Owner";
+const isManagerOrOwner = (role?: string) => !role || role === "Owner" || role === "Project Manager";
+const canReviewOrGlossary = (role?: string) =>
+  !role || role === "Owner" || role === "Project Manager" || role === "Translator";
+const canTypesetOrExport = (role?: string) =>
+  !role || role === "Owner" || role === "Project Manager" || role === "Typesetter";
+
 export function WorkspaceScreen({
   session,
   activeProject,
@@ -190,8 +197,16 @@ export function WorkspaceScreen({
                 onQueue={() => onNavigate("queue", project)}
                 onReview={() => onNavigate("review", project)}
                 onTypesetting={() => onNavigate("typesetting", project)}
-                onEdit={() => setEditing(project)}
-                onDelete={() => void removeProject(project)}
+                onEdit={
+                  isManagerOrOwner(project.current_user_role)
+                    ? () => setEditing(project)
+                    : undefined
+                }
+                onDelete={
+                  isOwnerRole(project.current_user_role)
+                    ? () => void removeProject(project)
+                    : undefined
+                }
               />
             ))}
           </div>
@@ -350,6 +365,7 @@ export function ReviewScreen({
   onNavigate: NavigateFn;
   onLogout: () => void;
 }) {
+  const canEditReview = canReviewOrGlossary(project.current_user_role);
   const [chapters, setChapters] = useState<ChapterSummary[]>([]);
   const [chapterId, setChapterId] = useState<number | null>(null);
   const [chapter, setChapter] = useState<Chapter | null>(null);
@@ -887,17 +903,25 @@ export function ReviewScreen({
               >
                 Next Page →
               </button>
-              <button
-                className={drawMode ? "draw-bubble-active" : ""}
-                onClick={() => {
-                  setDrawMode((current) => !current);
-                  setDrawStart(null);
-                  setDrawBox(null);
-                }}
-              >
-                {drawMode ? "✕ Cancel drawing" : "＋ Draw bubble"}
-              </button>
+              {canEditReview && (
+                <button
+                  className={drawMode ? "draw-bubble-active" : ""}
+                  onClick={() => {
+                    setDrawMode((current) => !current);
+                    setDrawStart(null);
+                    setDrawBox(null);
+                  }}
+                >
+                  {drawMode ? "✕ Cancel drawing" : "＋ Draw bubble"}
+                </button>
+              )}
             </div>
+
+            {!canEditReview && (
+              <div className="typesetting-message">
+                Read-only view: Your role (<strong>{project.current_user_role}</strong>) can inspect detected bubbles and OCR text, but only Owner, Project Manager, or Translator can edit or approve OCR.
+              </div>
+            )}
 
             <div className="review-grid">
               <div className="review-image-panel">
@@ -969,9 +993,11 @@ export function ReviewScreen({
               <div className="ocr-panel">
                 <div className="ocr-panel-title">
                   <h2>Extracted Text (Manga OCR)</h2>
-                  <button disabled={saving} onClick={() => void rerunOcr()}>
-                    <AppIcon name="refresh" /> Re-run OCR
-                  </button>
+                  {canEditReview && (
+                    <button disabled={saving} onClick={() => void rerunOcr()}>
+                      <AppIcon name="refresh" /> Re-run OCR
+                    </button>
+                  )}
                 </div>
                 {page.regions.map((region) => (
                   <div
@@ -982,18 +1008,21 @@ export function ReviewScreen({
                       <b>Bubble #{region.id} • Text Region</b>
                       <small>
                         Box: [{region.bbox.join(", ")}]{" "}
-                        <button
-                          className="delete-bubble-button"
-                          aria-label={`Delete bubble ${region.id}`}
-                          onClick={() => void removeBubble(region.id)}
-                        >
-                          <AppIcon name="trash" /> Delete
-                        </button>
+                        {canEditReview && (
+                          <button
+                            className="delete-bubble-button"
+                            aria-label={`Delete bubble ${region.id}`}
+                            onClick={() => void removeBubble(region.id)}
+                          >
+                            <AppIcon name="trash" /> Delete
+                          </button>
+                        )}
                       </small>
                     </div>
                     <textarea
                       id={`ocr-region-${region.id}`}
                       value={region.original_text}
+                      readOnly={!canEditReview}
                       onFocus={() => setActiveRegionId(region.id)}
                       onChange={(event) => updateOriginal(region.id, event.target.value)}
                     />
@@ -1002,24 +1031,28 @@ export function ReviewScreen({
                     </span>
                   </div>
                 ))}
-                <div className="review-secondary-actions">
-                  <button disabled={saving} onClick={() => void saveDraft()}>
-                    💾 Save OCR Draft
-                  </button>
-                  <button
-                    disabled={saving || page.status === "NEEDS_REVIEW"}
-                    onClick={() => void flagForReview()}
-                  >
-                    ⚑ {page.status === "NEEDS_REVIEW" ? "Flagged" : "Flag Page"}
-                  </button>
-                </div>
-                <button
-                  className="create-project-button review-save"
-                  disabled={saving}
-                  onClick={() => void saveAndTranslate()}
-                >
-                  {saving ? "Translating & Rendering... (30-60s)" : "Save OCR & Re-Translate →"}
-                </button>
+                {canEditReview && (
+                  <>
+                    <div className="review-secondary-actions">
+                      <button disabled={saving} onClick={() => void saveDraft()}>
+                        💾 Save OCR Draft
+                      </button>
+                      <button
+                        disabled={saving || page.status === "NEEDS_REVIEW"}
+                        onClick={() => void flagForReview()}
+                      >
+                        ⚑ {page.status === "NEEDS_REVIEW" ? "Flagged" : "Flag Page"}
+                      </button>
+                    </div>
+                    <button
+                      className="create-project-button review-save"
+                      disabled={saving}
+                      onClick={() => void saveAndTranslate()}
+                    >
+                      {saving ? "Translating & Rendering... (30-60s)" : "Save OCR & Re-Translate →"}
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           </>
@@ -1043,6 +1076,7 @@ export function TypesettingScreen({
   onNavigate: NavigateFn;
   onLogout: () => void;
 }) {
+  const canEditTypeset = canTypesetOrExport(project.current_user_role);
   const [chapters, setChapters] = useState<ChapterSummary[]>([]);
   const [chapterId, setChapterId] = useState<number | null>(null);
   const [chapter, setChapter] = useState<Chapter | null>(null);
@@ -1327,6 +1361,7 @@ export function TypesettingScreen({
                     <textarea
                       id="typeset-text"
                       value={text}
+                      readOnly={!canEditTypeset}
                       onChange={(event) => setText(event.target.value)}
                       rows={8}
                       placeholder="Enter translated dialogue..."
@@ -1340,6 +1375,7 @@ export function TypesettingScreen({
                       min="8"
                       max="120"
                       value={fontSize}
+                      disabled={!canEditTypeset}
                       onChange={(event) => setFontSize(Number(event.target.value))}
                     />
                     <span className="field-label">Alignment</span>
@@ -1348,6 +1384,7 @@ export function TypesettingScreen({
                         <button
                           type="button"
                           key={option}
+                          disabled={!canEditTypeset}
                           className={alignment === option ? "active" : ""}
                           aria-pressed={alignment === option}
                           onClick={() => setAlignment(option)}
@@ -1356,13 +1393,19 @@ export function TypesettingScreen({
                         </button>
                       ))}
                     </div>
-                    <button
-                      className="create-project-button full-width"
-                      disabled={saving || !text.trim()}
-                      onClick={() => void saveAndRender()}
-                    >
-                      {saving ? "Rendering..." : "⚡ Save & Re-render Now"}
-                    </button>
+                    {canEditTypeset ? (
+                      <button
+                        className="create-project-button full-width"
+                        disabled={saving || !text.trim()}
+                        onClick={() => void saveAndRender()}
+                      >
+                        {saving ? "Rendering..." : "⚡ Save & Re-render Now"}
+                      </button>
+                    ) : (
+                      <p className="muted">
+                        Read-only view ({project.current_user_role}): only Owner, Project Manager, or Typesetter can edit layout &amp; re-render.
+                      </p>
+                    )}
                   </>
                 ) : (
                   <p className="muted">No speech bubbles detected on this page.</p>
@@ -1387,6 +1430,8 @@ export function QueueScreen({
   onNavigate: NavigateFn;
   onLogout: () => void;
 }) {
+  const canManagePipeline = isManagerOrOwner(project.current_user_role);
+  const canDownloadZip = canTypesetOrExport(project.current_user_role);
   const [queue, setQueue] = useState<QueueSnapshot | null>(null);
   const [chapterId, setChapterId] = useState<number | null>(() => {
     const saved = Number(sessionStorage.getItem(`acl_active_chapter_${project.id}`) || 0);
@@ -1593,19 +1638,21 @@ export function QueueScreen({
                 </>
               )}
             </button>
-            <button
-              type="button"
-              className={completed ? "queue-secondary-button" : "create-project-button"}
-              disabled={!queue?.chapter_id || taskRunning}
-              onClick={() => void start()}
-            >
-              {taskRunning
-                ? `● ${queue?.task?.status === "QUEUED" ? "Queued" : "Running"} ${queue?.task?.progress_percent ?? 0}%`
-                : completed || taskStatus === "FAILED"
-                  ? "↻ Re-run Pipeline"
-                  : "▶ Run Pipeline"}
-            </button>
-            {(completed || hasRenderedPages) && (
+            {canManagePipeline && (
+              <button
+                type="button"
+                className={completed ? "queue-secondary-button" : "create-project-button"}
+                disabled={!queue?.chapter_id || taskRunning}
+                onClick={() => void start()}
+              >
+                {taskRunning
+                  ? `● ${queue?.task?.status === "QUEUED" ? "Queued" : "Running"} ${queue?.task?.progress_percent ?? 0}%`
+                  : completed || taskStatus === "FAILED"
+                    ? "↻ Re-run Pipeline"
+                    : "▶ Run Pipeline"}
+              </button>
+            )}
+            {canDownloadZip && (completed || hasRenderedPages) && (
               <button type="button" className="create-project-button" onClick={downloadZip}>
                 ⇩ Download ZIP
               </button>
@@ -1749,6 +1796,7 @@ export function ChapterScreen({
   onNavigate: NavigateFn;
   onLogout: () => void;
 }) {
+  const canManageChapter = isManagerOrOwner(project.current_user_role);
   const [chapters, setChapters] = useState<ChapterSummary[]>([]);
   const [selectedId, setSelectedId] = useState<number | "new">("new");
   const [newName, setNewName] = useState("");
@@ -1958,16 +2006,24 @@ export function ChapterScreen({
           </div>
           <div className="chapter-heading-actions">
             <span className="project-chip">Project: {project.title}</span>
-            <button className="danger-button" disabled={busy} onClick={() => void clearProject()}>
-              Clear old results
-            </button>
-            {chapter && (
+            {canManageChapter && (
+              <button className="danger-button" disabled={busy} onClick={() => void clearProject()}>
+                Clear old results
+              </button>
+            )}
+            {canManageChapter && chapter && (
               <button className="danger-button" disabled={busy} onClick={() => void removeChapter()}>
                 Delete chapter
               </button>
             )}
           </div>
         </div>
+
+        {!canManageChapter && (
+          <div className="typesetting-message">
+            Read-only view: Your role (<strong>{project.current_user_role}</strong>) cannot upload pages, clear old results, delete chapters, or start the AI pipeline. Only Owner and Project Manager have these permissions.
+          </div>
+        )}
 
         <div className="chapter-picker">
           <label>
@@ -2096,13 +2152,15 @@ export function ChapterScreen({
               Queue › YOLOv8 Detection › Manga OCR › Waiting Review › LaMa Inpainting › Typesetting
             </small>
           </div>
-          <button
-            className="create-project-button"
-            disabled={!files.length || busy}
-            onClick={() => void createAndUpload()}
-          >
-            {busy ? "Uploading..." : "Start AI Pipeline ▶"}
-          </button>
+          {canManageChapter && (
+            <button
+              className="create-project-button"
+              disabled={!files.length || busy}
+              onClick={() => void createAndUpload()}
+            >
+              {busy ? "Uploading..." : "Start AI Pipeline ▶"}
+            </button>
+          )}
         </div>
       </section>
     </AppLayout>
@@ -2625,12 +2683,14 @@ export function SettingsScreen({
                 <h2>Custom glossary</h2>
                 <p>Enforced in every translation pass across your manga projects.</p>
               </div>
-              <button
-                className="create-project-button"
-                onClick={() => setShowAdd((prev) => !prev)}
-              >
-                {showAdd ? "✕ Cancel" : "＋ Add term"}
-              </button>
+              {projects.some((p) => canReviewOrGlossary(p.current_user_role)) && (
+                <button
+                  className="create-project-button"
+                  onClick={() => setShowAdd((prev) => !prev)}
+                >
+                  {showAdd ? "✕ Cancel" : "＋ Add term"}
+                </button>
+              )}
             </div>
 
             {showAdd && (
@@ -2641,7 +2701,9 @@ export function SettingsScreen({
                   required
                 >
                   <option value="">Select project</option>
-                  {projects.map((project) => (
+                  {projects
+                    .filter((p) => canReviewOrGlossary(p.current_user_role))
+                    .map((project) => (
                     <option key={project.id} value={project.id}>
                       {project.title}
                     </option>
@@ -2736,21 +2798,27 @@ export function SettingsScreen({
                           <b>→</b>
                           <strong className="glossary-target-term">{item.target_term}</strong>
                           <div className="glossary-row-actions">
-                            <button
-                              type="button"
-                              className="glossary-action-btn"
-                              onClick={() => startEditGlossary(item)}
-                            >
-                              Edit
-                            </button>
-                            <button
-                              type="button"
-                              className="delete-bubble-button"
-                              disabled={busy}
-                              onClick={() => void handleDeleteGlossary(item)}
-                            >
-                              <AppIcon name="trash" /> Delete
-                            </button>
+                            {canReviewOrGlossary(
+                              projects.find((p) => p.id === item.project_id)?.current_user_role,
+                            ) && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="glossary-action-btn"
+                                  onClick={() => startEditGlossary(item)}
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  className="delete-bubble-button"
+                                  disabled={busy}
+                                  onClick={() => void handleDeleteGlossary(item)}
+                                >
+                                  <AppIcon name="trash" /> Delete
+                                </button>
+                              </>
+                            )}
                           </div>
                         </>
                       )}
@@ -2780,7 +2848,9 @@ export function SettingsScreen({
                   aria-label="Filter logs by project"
                 >
                   <option value="all">All Projects</option>
-                  {projects.map((project) => (
+                  {projects
+                    .filter((p) => canReviewOrGlossary(p.current_user_role))
+                    .map((project) => (
                     <option key={project.id} value={String(project.id)}>
                       {project.title}
                     </option>
