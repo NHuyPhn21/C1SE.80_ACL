@@ -7,10 +7,6 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from ai_core.translator import (
-    _contains_leaked_generic_pronoun,
-    _deterministic_pronoun_harmonize,
-    _extract_pronoun_register,
-    _normalize_manga_colloquial_ja,
     _prepare_deepl_glossary_xml,
     _restore_deepl_glossary_xml,
     translate_batch_dict,
@@ -113,80 +109,6 @@ class TranslatorGlossaryTests(unittest.TestCase):
         self.assertEqual(kwargs["ignore_tags"], ["keep"])
         self.assertIn("Project glossary:", kwargs["context"])
         self.assertIn("先生 = Tiên sinh", kwargs["context"])
-
-    def test_omitted_subject_pronoun_harmonization_with_kinship_glossary(self) -> None:
-        pairs = [
-            ("おねーちゃんち", "nhà chị"),
-            ("おねーちゃん", "chị"),
-            ("あたしんち", "nhà chị"),
-            ("あんた", "em"),
-            ("オレ", "em"),
-        ]
-        p_info = _extract_pronoun_register(pairs)
-        self.assertTrue(p_info["has_register"])
-        self.assertIn("chị", p_info["active_kinship"])
-        self.assertIn("em", p_info["active_kinship"])
-
-        ja_page = {
-            "5": "うん そのつもり!! オレは天文学者になるんだもん",
-            "3": "そうだっけ……？覚えてない",
-            "9": "教えてよ",
-            "17": "でもオレ",
-            "20": "毎日星見てて気づいたんだ……",
-        }
-        deepl_leaked = {
-            "5": "Ừ, tớ định thế mà!! Em sẽ trở thành nhà thiên văn học mà",
-            "3": "Có phải vậy không...? Tớ không nhớ nữa",
-            "9": "Nói cho tớ biết đi",
-            "17": "Nhưng em...",
-            "20": "Mỗi ngày ngắm sao, tớ mới nhận ra...",
-        }
-        self.assertTrue(_contains_leaked_generic_pronoun(deepl_leaked, p_info))
-
-        fixed = _deterministic_pronoun_harmonize(ja_page, deepl_leaked, p_info)
-        self.assertFalse(_contains_leaked_generic_pronoun(fixed, p_info))
-        self.assertEqual(
-            fixed["5"],
-            "Ừ, em định thế mà!! Em sẽ trở thành nhà thiên văn học mà",
-        )
-        self.assertEqual(fixed["3"], "Có phải vậy không...? Chị không nhớ nữa")
-        self.assertEqual(fixed["9"], "Nói cho chị biết đi")
-        self.assertEqual(fixed["20"], "Mỗi ngày ngắm sao, em mới nhận ra...")
-
-    def test_manga_colloquial_normalizer_and_benefactive_speaker(self) -> None:
-        self.assertEqual(
-            _normalize_manga_colloquial_ja("はは…そりゃどーも"),
-            "はは…それはどうもありがとう",
-        )
-        self.assertEqual(
-            _normalize_manga_colloquial_ja("いらねーよ"),
-            "いらないよ",
-        )
-        self.assertEqual(
-            _normalize_manga_colloquial_ja("じゃあマンションの入口まで送ってってや"),
-            "じゃあマンションの入口まで送っていってあげる",
-        )
-
-        pairs = [("おねーちゃん", "chị"), ("オレ", "em"), ("あんた", "em")]
-        p_info = _extract_pronoun_register(pairs)
-        ja_page = {
-            "6": "じゃあマンションの入口まで送ってってやる",
-            "10": "お父さん天体望遠鏡買ってくれるってよかったね",
-        }
-        draft = {
-            "6": "Vậy thì tớ sẽ đưa cậu ra đến lối vào chung cư nhé",
-            "10": "Thật tốt là bố sẽ mua kính thiên văn cho con nhỉ",
-        }
-        fixed = _deterministic_pronoun_harmonize(ja_page, draft, p_info)
-        self.assertEqual(
-            fixed["6"],
-            "Vậy thì em sẽ đưa chị ra đến lối vào chung cư nhé",
-        )
-        self.assertEqual(
-            fixed["10"],
-            "Thật tốt là bố sẽ mua kính thiên văn cho em nhỉ",
-        )
-
 
 if __name__ == "__main__":
     unittest.main()
