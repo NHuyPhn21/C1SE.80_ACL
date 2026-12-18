@@ -250,7 +250,8 @@ class SettingsService:
         db = self.session_factory()
         try:
             member_project_ids = db.query(ProjectMembership.project_id).filter(
-                ProjectMembership.user_id == user_id
+                ProjectMembership.user_id == user_id,
+                ProjectMembership.project_role.in_(("Owner", "Project Manager")),
             )
             project_query = db.query(Project.id).filter(
                 or_(

@@ -66,11 +66,11 @@ def send_password_reset_email(email: str, reset_link: str) -> None:
 
     plain_body = (
         "Use this single-use link to reset your ACL Studio password. "
-        f"The link expires in 15 minutes:\n\n{reset_link}"
+        f"The link expires in 30 minutes:\n\n{reset_link}"
     )
     html_body = (
         "<p>Use this single-use link to reset your ACL Studio "
-        "password. It expires in 15 minutes.</p>"
+        "password. It expires in 30 minutes.</p>"
         f'<p><a href="{reset_link}">Reset password</a></p>'
     )
 

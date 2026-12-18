@@ -1491,6 +1491,7 @@ export function QueueScreen({
     };
     const source = new EventSource(
       `${API_ORIGIN}/api/projects/${project.id}/queue/stream?chapter_id=${chapterId}`,
+      { withCredentials: true },
     );
     setStreamState("connecting");
     source.onopen = () => {
@@ -2589,7 +2590,7 @@ export function SettingsScreen({
   const handleClearLogs = async () => {
     const scopeLabel =
       logFilterProject === "all"
-        ? "all accessible projects"
+        ? "all projects you manage"
         : projectMap.get(Number(logFilterProject)) || "this project";
     if (!window.confirm(`Permanently clear system logs for ${scopeLabel}?`)) return;
     setBusy(true);
@@ -2600,7 +2601,11 @@ export function SettingsScreen({
         session.user.id,
         logFilterProject !== "all" ? Number(logFilterProject) : undefined,
       );
-      setLogs([]);
+      setLogs(await getSettingsLogs(
+        session.user.id,
+        logFilterProject !== "all" ? Number(logFilterProject) : undefined,
+        logFilterLevel,
+      ));
       setMessage(result.message);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Unable to clear system logs.");

@@ -6,7 +6,7 @@ from sqlalchemy.pool import StaticPool
 
 from backend.database import Base
 from backend.image_utils import BASE_DIR
-from backend.models import ApiKeyConfig, Chapter, ComicPage, Project, QueueTask, SystemLog, TextRegion, User
+from backend.models import ApiKeyConfig, Chapter, ComicPage, Project, ProjectMembership, QueueTask, SystemLog, TextRegion, User
 from services.settings_service import SettingsService
 from services.typesetting_service import save_translation_and_render
 
@@ -71,6 +71,15 @@ class SettingsAndTypesettingTests(unittest.TestCase):
         self.assertEqual(quota["glossary_terms"], 1)
         self.assertGreaterEqual(quota["requests_this_month"], 2)
 
+        db = self.session_factory()
+        translator = User(username="Translator", email="translator@example.com", password_hash="test")
+        db.add(translator)
+        db.flush()
+        db.add(ProjectMembership(project_id=self.project_id, user_id=translator.id, project_role="Translator"))
+        db.commit()
+        translator_id = translator.id
+        db.close()
+        self.assertEqual(service.clear_logs(translator_id), 0)
         deleted = service.clear_logs(self.user_id, self.project_id)
         self.assertEqual(deleted, 1)
         self.assertEqual(service.clear_logs(self.user_id, self.project_id), 0)

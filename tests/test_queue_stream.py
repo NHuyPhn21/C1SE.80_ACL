@@ -4,7 +4,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from backend import api
 
@@ -44,10 +44,18 @@ class QueueStreamTests(unittest.TestCase):
     def test_awaiting_review_is_terminal(self) -> None:
         frames = self.run_stream([snap("AWAITING_REVIEW", 100)])
         self.assertEqual(frames[-1], "event: done\ndata: {}\n\n")
+        request = Request({"type": "http", "method": "GET", "headers": []})
+        with patch.object(api, "authenticate_request", side_effect=[1, HTTPException(status_code=401)]), \
+             patch.object(api, "_check_project_role"), \
+             patch.object(api, "_serialize_queue", return_value=snap("RUNNING", 10)), \
+             patch.object(api.time, "sleep"):
+            frames = list(api._queue_event_stream(1, None, request))
+        self.assertEqual(len(frames), 1)
 
     def test_endpoint_unknown_project_is_404(self) -> None:
-        with self.assertRaises(HTTPException) as ctx:
-            api.stream_project_queue(999999)
+        with patch.object(api, "_check_project_role"):
+            with self.assertRaises(HTTPException) as ctx:
+                api.stream_project_queue(999999)
         self.assertEqual(ctx.exception.status_code, 404)
 
 

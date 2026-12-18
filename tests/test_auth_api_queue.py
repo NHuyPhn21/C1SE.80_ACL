@@ -12,6 +12,7 @@ from sqlalchemy.pool import StaticPool
 from backend.database import Base
 from backend.models import Chapter, ComicPage, Project, QueueTask, SystemLog, User
 from backend import queue_worker
+from backend.sessions import create_session, revoke_session
 from fastapi_app import app
 from models.auth import AuthResult, AuthTokens, User as AuthUser
 from services.auth_service import AuthServiceError
@@ -55,8 +56,26 @@ class AuthAndApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["user"]["email"], "editor@example.com")
         self.assertEqual(response.json()["tokens"]["access_token"], "access-token")
+        self.assertIn("HttpOnly", response.headers["set-cookie"])
         service_type.return_value.login.assert_called_once_with(
             "editor@example.com", "password123", True
+        )
+        self.assertEqual(
+            self.client.get("/api/projects?user_id=99", headers={"Authorization": "Bearer access-token"}).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post("/api/auth/logout", headers={"Authorization": "Bearer access-token"}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.get("/api/projects?user_id=12", headers={"Authorization": "Bearer access-token"}).status_code,
+            401,
+        )
+        create_session("test-expired", 12, 0)
+        self.assertEqual(
+            self.client.get("/api/projects?user_id=12", headers={"Authorization": "Bearer test-expired"}).status_code,
+            401,
         )
 
     @patch("backend.api.SqliteAuthService")
@@ -145,13 +164,21 @@ class AuthAndApiTests(unittest.TestCase):
             )
         ]
 
-        response = self.client.post(
-            "/api/projects?user_id=5",
-            json={
-                "title": "Manga Project",
-                "description": "Japanese to Vietnamese",
-            },
-        )
+        payload = {
+            "title": "Manga Project",
+            "description": "Japanese to Vietnamese",
+        }
+        self.assertEqual(self.client.post("/api/projects?user_id=5", json=payload).status_code, 401)
+        create_session("test-owner-token", 5, 3600)
+        self.addCleanup(revoke_session, "test-owner-token")
+        self.client.headers["Authorization"] = "Bearer test-owner-token"
+        self.assertEqual(self.client.post("/api/projects?user_id=6", json=payload).status_code, 403)
+        self.assertEqual(self.client.post("/api/projects?user_id=%C2%B2", json=payload).status_code, 403)
+        with patch("backend.api._get_user_project_role", return_value="Owner"):
+            response = self.client.post(
+                "/api/projects?user_id=5",
+                json=payload,
+            )
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["progress_percent"], 25)
@@ -208,10 +235,27 @@ class QueueApiAndWorkerTests(unittest.TestCase):
         db.commit()
         self.project_id = project.id
         self.chapter_id = chapter.id
+        self.owner_id = user.id
         db.close()
+        create_session("test-queue-owner", self.owner_id, 3600)
+        self.addCleanup(revoke_session, "test-queue-owner")
+        self.client.headers["Authorization"] = "Bearer test-queue-owner"
 
     def test_queue_endpoint_serializes_real_database_state(self) -> None:
         with patch("backend.api.SessionLocal", self.session_factory):
+            self.assertEqual(
+                self.client.get(f"/api/projects/{self.project_id}/queue", headers={"Authorization": ""}).status_code,
+                401,
+            )
+            create_session("test-outsider", self.owner_id + 100, 3600)
+            self.addCleanup(revoke_session, "test-outsider")
+            self.assertEqual(
+                self.client.get(
+                    f"/api/projects/{self.project_id}/queue",
+                    headers={"Authorization": "Bearer test-outsider", "X-User-Id": str(self.owner_id)},
+                ).status_code,
+                403,
+            )
             response = self.client.get(f"/api/projects/{self.project_id}/queue")
 
         self.assertEqual(response.status_code, 200)
@@ -231,6 +275,7 @@ class QueueApiAndWorkerTests(unittest.TestCase):
         with (
             patch("backend.api.SessionLocal", self.session_factory),
             patch("backend.api.submit_pipeline_task") as submit,
+            patch("backend.api.SettingsService"),
         ):
             response = self.client.post(
                 f"/api/projects/{self.project_id}/queue/start",
@@ -256,7 +301,7 @@ class QueueApiAndWorkerTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 404)
-        self.assertEqual(response.json()["detail"], "Chapter not found")
+        self.assertEqual(response.json()["detail"], "Project not found")
 
     def test_worker_marks_empty_chapter_as_failed(self) -> None:
         db = self.session_factory()

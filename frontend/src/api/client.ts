@@ -68,17 +68,18 @@ export const request = async <T>(
   try {
     const rawAuth = localStorage.getItem("acl.auth");
     if (rawAuth) {
-      const parsed = JSON.parse(rawAuth) as { user?: { id?: string | number } };
-      if (parsed?.user?.id !== undefined && parsed?.user?.id !== null && !headers.has("X-User-Id")) {
-        headers.set("X-User-Id", String(parsed.user.id));
+      const parsed = JSON.parse(rawAuth) as { accessToken?: string };
+      if (parsed.accessToken && !headers.has("Authorization")) {
+        headers.set("Authorization", `Bearer ${parsed.accessToken}`);
       }
     }
   } catch {
-    // Ignore malformed localStorage auth entry
+    localStorage.removeItem("acl.auth");
+    window.dispatchEvent(new Event("acl:session-expired"));
   }
 
   try {
-    response = await fetch(url, { ...init, headers });
+    response = await fetch(url, { ...init, headers, credentials: "include" });
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") {
       throw new ApiRequestError("The request was cancelled or timed out.");
@@ -90,6 +91,10 @@ export const request = async <T>(
   }
 
   if (!response.ok) {
+    if (response.status === 401 && !url.startsWith("/api/auth/")) {
+      localStorage.removeItem("acl.auth");
+      window.dispatchEvent(new Event("acl:session-expired"));
+    }
     const body: unknown = await response.json().catch(() => null);
     const message = getErrorMessage(body, response.status);
 

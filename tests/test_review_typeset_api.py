@@ -39,7 +39,9 @@ class ReviewEndpointTests(unittest.TestCase):
 
     @patch("backend.api._page_response", return_value={"id": 5, "status": "NEEDS_REVIEW"})
     @patch("backend.api.flag_page_for_second_review")
-    def test_flag_endpoint(self, flag, _page) -> None:
+    @patch("backend.api._check_project_role")
+    @patch("backend.api._project_id_for_page", return_value=1)
+    def test_flag_endpoint(self, _project, _role, flag, _page) -> None:
         result = flag_page(5)
         flag.assert_called_once_with(5)
         self.assertEqual(result["status"], "NEEDS_REVIEW")
