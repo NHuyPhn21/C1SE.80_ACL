@@ -1810,7 +1810,7 @@ export function ChapterScreen({
         setSelectedId(loaded.length ? loaded[loaded.length - 1].id : "new");
       })
       .catch(() => setChapters([]));
-  }, [project.id]);
+  }, [project.id, canManageChapter]);
   const [files, setFiles] = useState<File[]>([]);
   const [dragActive, setDragActive] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -1818,11 +1818,19 @@ export function ChapterScreen({
   const [message, setMessage] = useState("");
   const pasteCounterRef = useRef(1);
 
+  useEffect(() => {
+    if (!canManageChapter) {
+      setFiles([]);
+      setError("");
+      setMessage("");
+    }
+  }, [canManageChapter]);
+
   const MAX_BATCH_PAGES = 50;
   const MAX_BATCH_BYTES = 100 * 1024 * 1024; // 100MB
 
   const appendImageFiles = (incoming: File[], sourceLabel?: string) => {
-    if (!incoming.length) return;
+    if (!canManageChapter || !incoming.length) return;
     setError("");
     const valid = incoming.filter(
       (file) =>
@@ -1863,7 +1871,7 @@ export function ChapterScreen({
 
   useEffect(() => {
     const handleWindowPaste = (event: ClipboardEvent) => {
-      if (busy) return;
+      if (busy || !canManageChapter) return;
       const items = event.clipboardData?.items;
       if (!items) return;
       const pastedImages: File[] = [];
@@ -1896,7 +1904,7 @@ export function ChapterScreen({
     };
     window.addEventListener("paste", handleWindowPaste);
     return () => window.removeEventListener("paste", handleWindowPaste);
-  }, [busy]);
+  }, [busy, canManageChapter]);
 
   const removeFile = (indexToRemove: number) => {
     setFiles((current) => current.filter((_, idx) => idx !== indexToRemove));
@@ -1904,7 +1912,7 @@ export function ChapterScreen({
   };
 
   const createAndUpload = async () => {
-    if (!files.length) return;
+    if (!canManageChapter || !files.length) return;
     if (files.length > MAX_BATCH_PAGES) {
       setError(`Cannot exceed ${MAX_BATCH_PAGES} pages per chapter batch.`);
       return;
@@ -2003,7 +2011,11 @@ export function ChapterScreen({
         <div className="chapter-heading">
           <div>
             <h1>Chapter Studio</h1>
-            <p>Upload chapter raw scans and configure AI pipeline execution.</p>
+            <p>
+              {canManageChapter
+                ? "Upload chapter raw scans and configure AI pipeline execution."
+                : "Select an existing chapter to view its status."}
+            </p>
           </div>
           <div className="chapter-heading-actions">
             <span className="project-chip">Project: {project.title}</span>
@@ -2022,7 +2034,7 @@ export function ChapterScreen({
 
         {!canManageChapter && (
           <div className="typesetting-message">
-            Read-only view: Your role (<strong>{project.current_user_role}</strong>) cannot upload pages, clear old results, delete chapters, or start the AI pipeline. Only Owner and Project Manager have these permissions.
+            Read-only view: You can select existing chapters. Only Owner and Project Manager can create chapters, upload pages, clear old results, delete chapters, or start the AI pipeline.
           </div>
         )}
 
@@ -2041,10 +2053,18 @@ export function ChapterScreen({
                   {item.chapter_name || `Chapter ${item.chapter_number}`}
                 </option>
               ))}
-              <option value="new">＋ New chapter…</option>
+              {canManageChapter ? (
+                <option value="new">＋ New chapter…</option>
+              ) : (
+                chapters.length === 0 && (
+                  <option value="new" disabled>
+                    No chapters available
+                  </option>
+                )
+              )}
             </select>
           </label>
-          {selectedId === "new" && (
+          {canManageChapter && selectedId === "new" && (
             <label>
               <strong>New chapter name</strong>
               <input
@@ -2057,103 +2077,109 @@ export function ChapterScreen({
           )}
         </div>
 
-        <label
-          className={`dropzone ${dragActive ? "drag-active" : ""}`}
-          onDragOver={(event) => {
-            event.preventDefault();
-            if (!dragActive) setDragActive(true);
-          }}
-          onDragLeave={(event) => {
-            event.preventDefault();
-            setDragActive(false);
-          }}
-          onDrop={(event) => {
-            event.preventDefault();
-            setDragActive(false);
-            if (!busy && event.dataTransfer?.files?.length) {
-              appendImageFiles(Array.from(event.dataTransfer.files), "✓ Dropped image files ready!");
-            }
-          }}
-        >
-          <span className="upload-cloud">☁</span>
-          <strong>Drag &amp; drop comic pages</strong>
-          <small>
-            Supports full pages, single pages &amp; cropped snippets (JPG, PNG, WEBP • up to 50 pages / 100MB)
-          </small>
-          <span className="browse-button">Browse Files from Computer</span>
-          <input
-            type="file"
-            multiple
-            accept=".jpg,.jpeg,.png,.webp"
-            onChange={(event) => {
-              selectFiles(event.target.files);
-              event.currentTarget.value = "";
+        {canManageChapter && (
+          <label
+            className={`dropzone ${dragActive ? "drag-active" : ""}`}
+            onDragOver={(event) => {
+              event.preventDefault();
+              if (!dragActive) setDragActive(true);
             }}
-          />
-        </label>
-
-        {error && <div className="dashboard-error">{error}</div>}
-
-        <div className="upload-list">
-          <div className="upload-list-heading">
-            <strong>Uploaded Pages ({files.length} files ready)</strong>
-            <button onClick={() => setFiles([])}>Clear all</button>
-          </div>
-          {files.length === 0 ? (
-            <div className="upload-empty">
-              No files selected. Upload real comic pages to continue.
-            </div>
-          ) : (
-            files.map((file, index) => (
-              <div className="upload-row" key={`${file.name}-${index}`}>
-                <span>▣</span>
-                <strong>{file.name}</strong>
-                <small>({(file.size / 1024 / 1024).toFixed(1)} MB)</small>
-                <em>✓ Ready for detection</em>
-                <button
-                  type="button"
-                  className="upload-remove-btn"
-                  title={`Remove ${file.name}`}
-                  onClick={() => removeFile(index)}
-                >
-                  ✕
-                </button>
-              </div>
-            ))
-          )}
-        </div>
-
-        <div className="language-cards">
-          <div>
-            <strong>Source Language</strong>
-            <select defaultValue="Japanese">
-              <option>Japanese (Raw Manga)</option>
-              <option>English</option>
-            </select>
-            <small>● Active Engine: MangaOCR</small>
-          </div>
-          <div>
-            <strong>Target Language</strong>
-            <select defaultValue="Vietnamese">
-              <option>Vietnamese</option>
-            </select>
-            <small>● Translator: DeepL + Gemini &amp; Custom Glossary</small>
-          </div>
-        </div>
-
-        <div className="pipeline-bar">
-          <div>
-            <strong>
-              {message ||
-                (files.length
-                  ? `Ready to process ${files.length} page${files.length > 1 ? "s" : ""} in Asynchronous Queue`
-                  : "Ready when pages are uploaded")}
-            </strong>
+            onDragLeave={(event) => {
+              event.preventDefault();
+              setDragActive(false);
+            }}
+            onDrop={(event) => {
+              event.preventDefault();
+              setDragActive(false);
+              if (!busy && event.dataTransfer?.files?.length) {
+                appendImageFiles(Array.from(event.dataTransfer.files), "✓ Dropped image files ready!");
+              }
+            }}
+          >
+            <span className="upload-cloud">☁</span>
+            <strong>Drag &amp; drop comic pages</strong>
             <small>
-              Queue › YOLOv8 Detection › Manga OCR › Waiting Review › LaMa Inpainting › Typesetting
+              Supports full pages, single pages &amp; cropped snippets (JPG, PNG, WEBP • up to 50 pages / 100MB)
             </small>
+            <span className="browse-button">Browse Files from Computer</span>
+            <input
+              type="file"
+              multiple
+              accept=".jpg,.jpeg,.png,.webp"
+              onChange={(event) => {
+                selectFiles(event.target.files);
+                event.currentTarget.value = "";
+              }}
+            />
+          </label>
+        )}
+
+        {canManageChapter && error && <div className="dashboard-error">{error}</div>}
+
+        {canManageChapter && (
+          <div className="upload-list">
+            <div className="upload-list-heading">
+              <strong>Uploaded Pages ({files.length} files ready)</strong>
+              <button onClick={() => setFiles([])}>Clear all</button>
+            </div>
+            {files.length === 0 ? (
+              <div className="upload-empty">
+                No files selected. Upload real comic pages to continue.
+              </div>
+            ) : (
+              files.map((file, index) => (
+                <div className="upload-row" key={`${file.name}-${index}`}>
+                  <span>▣</span>
+                  <strong>{file.name}</strong>
+                  <small>({(file.size / 1024 / 1024).toFixed(1)} MB)</small>
+                  <em>✓ Ready for detection</em>
+                  <button
+                    type="button"
+                    className="upload-remove-btn"
+                    title={`Remove ${file.name}`}
+                    onClick={() => removeFile(index)}
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))
+            )}
           </div>
-          {canManageChapter && (
+        )}
+
+        {canManageChapter && (
+          <div className="language-cards">
+            <div>
+              <strong>Source Language</strong>
+              <select defaultValue="Japanese">
+                <option>Japanese (Raw Manga)</option>
+                <option>English</option>
+              </select>
+              <small>● Active Engine: MangaOCR</small>
+            </div>
+            <div>
+              <strong>Target Language</strong>
+              <select defaultValue="Vietnamese">
+                <option>Vietnamese</option>
+              </select>
+              <small>● Translator: DeepL + Gemini &amp; Custom Glossary</small>
+            </div>
+          </div>
+        )}
+
+        {canManageChapter && (
+          <div className="pipeline-bar">
+            <div>
+              <strong>
+                {message ||
+                  (files.length
+                    ? `Ready to process ${files.length} page${files.length > 1 ? "s" : ""} in Asynchronous Queue`
+                    : "Ready when pages are uploaded")}
+              </strong>
+              <small>
+                Queue › YOLOv8 Detection › Manga OCR › Waiting Review › LaMa Inpainting › Typesetting
+              </small>
+            </div>
             <button
               className="create-project-button"
               disabled={!files.length || busy}
@@ -2161,8 +2187,8 @@ export function ChapterScreen({
             >
               {busy ? "Uploading..." : "Start AI Pipeline ▶"}
             </button>
-          )}
-        </div>
+          </div>
+        )}
       </section>
     </AppLayout>
   );
