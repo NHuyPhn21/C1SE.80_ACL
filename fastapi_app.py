@@ -10,14 +10,18 @@ try:
 except ImportError:
     pass
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.api import router
-from backend.database import init_db
+from sqlalchemy import or_
+
+from backend.api import _check_project_role, router
+from backend.database import SessionLocal, init_db
 from backend.image_utils import BASE_DIR
+from backend.models import ComicPage
+from backend.sessions import authenticate_request
 
 _default_origins = [
     "http://localhost:5173",
@@ -45,8 +49,29 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-app.mount("/media", StaticFiles(directory=DATA_DIR), name="media")
 app.include_router(router)
+
+
+@app.get("/media/{media_path:path}")
+def project_media(media_path: str, request: Request):
+    user_id = authenticate_request(request)
+    path = (DATA_DIR / media_path).resolve()
+    if DATA_DIR.resolve() not in path.parents or not path.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    stored_path = f"data/{media_path}"
+    db = SessionLocal()
+    try:
+        page = db.query(ComicPage).filter(or_(
+            ComicPage.original_path == stored_path,
+            ComicPage.clean_path == stored_path,
+            ComicPage.rendered_path == stored_path,
+        )).first()
+        if page is None or page.chapter is None:
+            raise HTTPException(status_code=404, detail="File not found")
+        _check_project_role(page.chapter.project_id, user_id, ("Owner", "Project Manager", "Translator", "Typesetter"))
+    finally:
+        db.close()
+    return FileResponse(path)
 
 
 @app.get("/health")

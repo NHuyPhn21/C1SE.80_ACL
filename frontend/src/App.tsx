@@ -1,5 +1,5 @@
-import { useState } from "react";
-import type { ProjectSummary } from "./api";
+import { useEffect, useState } from "react";
+import { logout, type ProjectSummary } from "./api";
 import type { ScreenName } from "./components/AppLayout";
 import { AuthScreen, type AuthSession } from "./features/auth/AuthScreen";
 import { ResetPasswordScreen } from "./features/auth/ResetPasswordScreen";
@@ -32,11 +32,24 @@ export default function App() {
       new URLSearchParams(window.location.search).has("token"),
   );
 
-  const handleLogout = () => {
+  const clearSession = () => {
     localStorage.removeItem(SESSION_KEY);
     setSession(null);
     setActiveProject(null);
     setScreen("workspace");
+  };
+
+  useEffect(() => {
+    window.addEventListener("acl:session-expired", clearSession);
+    return () => window.removeEventListener("acl:session-expired", clearSession);
+  }, []);
+
+  const handleLogout = () => {
+    void logout()
+      .then(clearSession)
+      .catch((error: unknown) => {
+        window.alert(error instanceof Error ? error.message : "Unable to sign out.");
+      });
   };
 
   const navigate = (nextScreen: ScreenName, project?: ProjectSummary) => {

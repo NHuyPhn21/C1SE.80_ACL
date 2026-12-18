@@ -75,7 +75,9 @@ ACL áp dụng **Kiến trúc Client–Server 4 tầng** kết hợp **Hàng đ�
 
 ## 3. Tính năng cốt lõi & Ma trận phân quyền RBAC
 
-Mọi thao tác trong dự án đều được kiểm tra phân quyền **đồng bộ trên cả giao diện React lẫn tầng API FastAPI** (trả `HTTP 403 Forbidden` nếu vượt quyền):
+Các thao tác theo vai trò được kiểm soát trên giao diện React và API FastAPI; yêu cầu thiếu phiên hợp lệ trả `HTTP 401`, còn thao tác vượt quyền trả `HTTP 403`:
+
+Backend xác thực phiên đăng nhập trước khi kiểm tra vai trò; ID do client gửi không thay thế danh tính trong phiên. Phiên hết hạn sau 1 giờ, bị thu hồi khi đăng xuất hoặc đổi mật khẩu, và được lưu **trong bộ nhớ của một tiến trình backend**: khởi động lại backend sẽ yêu cầu đăng nhập lại. Cách này phù hợp triển khai một tiến trình, không dùng nhiều tiến trình backend hoặc nhiều máy chủ; cần kho phiên dùng chung trước khi mở rộng. Với HTTPS sau reverse proxy, cấu hình proxy tin cậy và chuyển tiếp `X-Forwarded-Proto` chính xác.
 
 | Nhóm chức năng / Thao tác | Owner | Project Manager | Translator | Typesetter |
 | :--- | :---: | :---: | :---: | :---: |
@@ -97,7 +99,7 @@ Mọi thao tác trong dự án đều được kiểm tra phân quyền **đồn
 | :--- | :---: | :---: | :--- |
 | **Phát hiện bóng thoại (`YOLOv8n`)** | `≥ 85%` | **94.65% mAP@0.50** | Đỉnh **95.62%** · Precision `91.82%` · Recall `88.10%` (20 trang val, 502 box) |
 | **Đọc chữ Nhật (`MangaOCR`)** | `≥ 80%` | **94.85%** | Đúng `442 / 466` ký tự (`CER = 5.15%`) trên 37 bóng thoại kiểm thử độc lập |
-| **Tốc độ xử lý trung bình** | `< 30 s / trang` | **6.36 s / trang** | Nhanh gấp **4.7×** mục tiêu (`~3.1 s` OCR + `~1.9 s` tẩy/dàn + `~1.4 s` API) |
+| **Tốc độ xử lý ước tính** | `< 30 s / ảnh` | **6.36 s / ảnh (ước tính)** | Đo local sau warm-up: `3.05 s` phát hiện/OCR + `1.91 s` tẩy/dàn chữ mẫu; cộng `1.4 s` giả định cho Cloud API, không phải thời gian API đã đo. |
 | **Thời gian làm thủ công tiết kiệm** | `Tới 80%` | **~80%** | Pilot thực tế 2 trang đôi (37 bóng): giảm từ `~15 phút` xuống `~3 phút` |
 | **Kiểm thử chất lượng (QA)** | `100% Pass` | **75 / 75** & **90 / 90** | `75` kịch bản chức năng/E2E (`73` tự động API & Playwright, `1` kiểm tra trực quan thủ công, `1` chờ tự động hóa) + `90` bài hồi quy `Pytest` |
 

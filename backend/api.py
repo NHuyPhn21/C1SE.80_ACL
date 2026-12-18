@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import APIRouter, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -50,9 +50,28 @@ from services.review_service import ReviewServiceError, flag_page_for_second_rev
 from services.typesetting_service import TypesettingServiceError, save_translation_and_render
 from services.settings_service import SettingsService, SettingsServiceError
 from backend.queue_worker import submit_pipeline_task
+from backend.sessions import authenticate_request, create_session, revoke_session
 
 
-router = APIRouter(prefix="/api")
+def _authenticate_api(request: Request) -> None:
+    if request.url.path in {
+        "/api/auth/login", "/api/auth/register", "/api/auth/forgot-password",
+        "/api/auth/verify-reset-token", "/api/auth/reset-password",
+    }:
+        return
+    user_id = authenticate_request(request)
+    for name in ("user_id", "caller_user_id"):
+        for value in request.query_params.getlist(name):
+            try:
+                claimed_id = int(value)
+            except ValueError as exc:
+                raise HTTPException(status_code=403, detail="User identity does not match your session.") from exc
+            if claimed_id != user_id:
+                raise HTTPException(status_code=403, detail="User identity does not match your session.")
+    request.state.user_id = user_id
+
+
+router = APIRouter(prefix="/api", dependencies=[Depends(_authenticate_api)])
 UPLOADS_DIR = BASE_DIR / "data" / "raw_images" / "uploads"
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 init_db()
@@ -98,13 +117,9 @@ def _ensure_chapter(db: Session, chapter_id: int | None) -> Chapter:
 
 
 def _resolve_user_id(http_request: Request | None = None, explicit_user_id: int | None = None) -> int | None:
-    if explicit_user_id is not None:
-        return explicit_user_id
     if http_request is not None:
-        raw = http_request.headers.get("x-user-id")
-        if raw and raw.strip().isdigit():
-            return int(raw.strip())
-    return None
+        return getattr(http_request.state, "user_id", None)
+    return explicit_user_id
 
 
 def _get_user_project_role(project_id: int, user_id: int | None) -> str:
@@ -161,7 +176,7 @@ def _project_id_for_region(region_id: int | None) -> int | None:
 
 def _check_project_role(project_id: int, user_id: int | None, allowed_roles: tuple[str, ...]) -> None:
     if user_id is None:
-        return
+        raise HTTPException(status_code=401, detail="Please sign in.")
     db = SessionLocal()
     try:
         project = db.query(Project).filter(Project.id == project_id).first()
@@ -209,14 +224,24 @@ def _serialize_page(page: ComicPage) -> dict:
     }
 
 
+def _session_cookie(response: Response, request: Request, token: str, expires_in: int) -> None:
+    forwarded_scheme = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    response.set_cookie(
+        "acl_session", token, httponly=True, samesite="lax",
+        secure=request.url.scheme == "https" or forwarded_scheme == "https", max_age=expires_in,
+    )
+
+
 @router.post("/auth/login")
-def login(request: LoginRequest) -> dict:
+def login(request: LoginRequest, response: Response, http_request: Request) -> dict:
     try:
         result = SqliteAuthService().login(
             request.email,
             request.password,
             request.remember_me,
         )
+        create_session(result.tokens.access_token, int(result.user.id), result.tokens.expires_in or 3600)
+        _session_cookie(response, http_request, result.tokens.access_token, result.tokens.expires_in or 3600)
         return {
             "user": {
                 "id": result.user.id,
@@ -235,13 +260,15 @@ def login(request: LoginRequest) -> dict:
 
 
 @router.post("/auth/register")
-def register(request: RegisterRequest) -> dict:
+def register(request: RegisterRequest, response: Response, http_request: Request) -> dict:
     try:
         result = SqliteAuthService().register(
             request.full_name,
             request.email,
             request.password,
         )
+        create_session(result.tokens.access_token, int(result.user.id), result.tokens.expires_in or 3600)
+        _session_cookie(response, http_request, result.tokens.access_token, result.tokens.expires_in or 3600)
         return {
             "user": {
                 "id": result.user.id,
@@ -257,6 +284,14 @@ def register(request: RegisterRequest) -> dict:
         }
     except AuthServiceError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/auth/logout")
+def logout(http_request: Request, response: Response) -> dict:
+    authorization = http_request.headers.get("authorization", "")
+    revoke_session(authorization.partition(" ")[2])
+    response.delete_cookie("acl_session")
+    return {"message": "Signed out."}
 
 
 @router.post("/auth/forgot-password")
@@ -401,7 +436,8 @@ def delete_project(project_id: int, user_id: int | None = None, http_request: Re
 
 
 @router.get("/projects/{project_id}/members")
-def list_project_members(project_id: int) -> list[dict]:
+def list_project_members(project_id: int, http_request: Request = None) -> list[dict]:
+    _check_project_role(project_id, _resolve_user_id(http_request), ("Owner", "Project Manager", "Translator", "Typesetter"))
     try:
         return [
             {
@@ -419,10 +455,11 @@ def list_project_members(project_id: int) -> list[dict]:
 
 @router.post("/projects/{project_id}/members")
 def invite_project_member(
-    project_id: int, request: TeamInviteRequest, caller_user_id: int | None = None
+    project_id: int, request: TeamInviteRequest, caller_user_id: int | None = None,
+    http_request: Request = None,
 ) -> dict:
     try:
-        _check_project_role(project_id, caller_user_id, ("Owner", "Project Manager"))
+        _check_project_role(project_id, _resolve_user_id(http_request, caller_user_id), ("Owner", "Project Manager"))
         member = TeamService().invite_member(project_id, request.email, request.role)
         return {
             "user_id": member.user_id,
@@ -436,9 +473,9 @@ def invite_project_member(
 
 
 @router.delete("/projects/{project_id}/members/{user_id}")
-def remove_project_member(project_id: int, user_id: int, caller_user_id: int | None = None) -> dict:
+def remove_project_member(project_id: int, user_id: int, caller_user_id: int | None = None, http_request: Request = None) -> dict:
     try:
-        _check_project_role(project_id, caller_user_id, ("Owner", "Project Manager"))
+        _check_project_role(project_id, _resolve_user_id(http_request, caller_user_id), ("Owner", "Project Manager"))
         TeamService().remove_member(project_id, user_id)
         return {"removed_user_id": user_id, "message": "Member removed from project."}
     except TeamServiceError as exc:
@@ -447,10 +484,11 @@ def remove_project_member(project_id: int, user_id: int, caller_user_id: int | N
 
 @router.patch("/projects/{project_id}/members/{user_id}")
 def update_project_member_role(
-    project_id: int, user_id: int, request: RoleUpdateRequest, caller_user_id: int | None = None
+    project_id: int, user_id: int, request: RoleUpdateRequest, caller_user_id: int | None = None,
+    http_request: Request = None,
 ) -> dict:
     try:
-        _check_project_role(project_id, caller_user_id, ("Owner", "Project Manager"))
+        _check_project_role(project_id, _resolve_user_id(http_request, caller_user_id), ("Owner", "Project Manager"))
         member = TeamService().update_member_role(project_id, user_id, request.role)
         return {
             "user_id": member.user_id,
@@ -778,10 +816,23 @@ def get_settings_logs(
 def clear_settings_logs(user_id: int, project_id: int | None = None) -> dict:
     if project_id is not None:
         _check_project_role(project_id, user_id, ("Owner", "Project Manager"))
+    else:
+        db = SessionLocal()
+        try:
+            managed = db.query(ProjectMembership.project_id).filter(
+                ProjectMembership.user_id == user_id,
+                ProjectMembership.project_role.in_(("Owner", "Project Manager")),
+            )
+            if not db.query(Project.id).filter(
+                or_(Project.owner_id == user_id, Project.id.in_(managed))
+            ).first():
+                raise HTTPException(status_code=403, detail="Only Owners or Project Managers can clear logs.")
+        finally:
+            db.close()
     deleted_count = SettingsService().clear_logs(user_id, project_id)
     return {
         "deleted_count": deleted_count,
-        "message": f"Cleared {deleted_count} system log entries.",
+        "message": f"Cleared {deleted_count} system log entries from projects you manage.",
     }
 
 
@@ -871,7 +922,8 @@ def delete_glossary_entry(glossary_id: int, user_id: int) -> dict:
 
 
 @router.get("/projects/{project_id}/chapters")
-def list_project_chapters(project_id: int) -> list[dict]:
+def list_project_chapters(project_id: int, http_request: Request = None) -> list[dict]:
+    _check_project_role(project_id, _resolve_user_id(http_request), ("Owner", "Project Manager", "Translator", "Typesetter"))
     db = SessionLocal()
     try:
         if db.query(Project).filter(Project.id == project_id).first() is None:
@@ -1045,7 +1097,8 @@ def _serialize_queue(db: Session, project_id: int, chapter_id: int | None = None
 
 
 @router.get("/projects/{project_id}/queue")
-def get_project_queue(project_id: int, chapter_id: int | None = None) -> dict:
+def get_project_queue(project_id: int, chapter_id: int | None = None, http_request: Request = None) -> dict:
+    _check_project_role(project_id, _resolve_user_id(http_request), ("Owner", "Project Manager", "Translator", "Typesetter"))
     db = SessionLocal()
     try:
         if db.query(Project).filter(Project.id == project_id).first() is None:
@@ -1065,7 +1118,7 @@ QUEUE_STREAM_HEARTBEAT_SECONDS = 15.0
 QUEUE_STREAM_MAX_SECONDS = 30 * 60
 
 
-def _queue_event_stream(project_id: int, chapter_id: int | None):
+def _queue_event_stream(project_id: int, chapter_id: int | None, request: Request | None = None):
     """Yield SSE frames whenever the queue snapshot (task, pages or logs) changes.
 
     The stream ends with an ``event: done`` frame once the task reaches a
@@ -1075,6 +1128,16 @@ def _queue_event_stream(project_id: int, chapter_id: int | None):
     last_sent = time.monotonic()
     started = last_sent
     while time.monotonic() - started < QUEUE_STREAM_MAX_SECONDS:
+        if request is not None:
+            try:
+                _check_project_role(
+                    project_id, authenticate_request(request),
+                    ("Owner", "Project Manager", "Translator", "Typesetter"),
+                )
+            except HTTPException as exc:
+                if exc.status_code not in (401, 403, 404):
+                    raise
+                return
         db = SessionLocal()
         try:
             snapshot = _serialize_queue(db, project_id, chapter_id)
@@ -1097,7 +1160,8 @@ def _queue_event_stream(project_id: int, chapter_id: int | None):
 
 
 @router.get("/projects/{project_id}/queue/stream")
-def stream_project_queue(project_id: int, chapter_id: int | None = None):
+def stream_project_queue(project_id: int, chapter_id: int | None = None, http_request: Request = None):
+    _check_project_role(project_id, _resolve_user_id(http_request), ("Owner", "Project Manager", "Translator", "Typesetter"))
     db = SessionLocal()
     try:
         if db.query(Project).filter(Project.id == project_id).first() is None:
@@ -1109,7 +1173,7 @@ def stream_project_queue(project_id: int, chapter_id: int | None = None):
     finally:
         db.close()
     return StreamingResponse(
-        _queue_event_stream(project_id, chapter_id),
+        _queue_event_stream(project_id, chapter_id, http_request),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -1227,8 +1291,9 @@ async def upload_page(
     http_request: Request = None,
 ) -> dict:
     pid = _project_id_for_chapter(chapter_id)
-    if pid is not None:
-        _check_project_role(pid, _resolve_user_id(http_request, user_id), ("Owner", "Project Manager"))
+    if pid is None:
+        raise HTTPException(status_code=404, detail="Chapter not found")
+    _check_project_role(pid, _resolve_user_id(http_request, user_id), ("Owner", "Project Manager"))
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in {".jpg", ".jpeg", ".png", ".webp"}:
         raise HTTPException(status_code=415, detail="Unsupported image format")
@@ -1465,7 +1530,11 @@ def rerun_page_ocr(
 
 
 @router.get("/chapters/{chapter_id}")
-def get_chapter(chapter_id: int) -> dict:
+def get_chapter(chapter_id: int, http_request: Request = None) -> dict:
+    project_id = _project_id_for_chapter(chapter_id)
+    if project_id is None:
+        raise HTTPException(status_code=404, detail="Chapter not found")
+    _check_project_role(project_id, _resolve_user_id(http_request), ("Owner", "Project Manager", "Translator", "Typesetter"))
     db = SessionLocal()
     try:
         chapter = db.query(Chapter).filter(Chapter.id == chapter_id).first()
@@ -1738,8 +1807,12 @@ def save_page_ocr_draft(
 
 
 @router.post("/pages/{page_id}/flag")
-def flag_page(page_id: int) -> dict:
+def flag_page(page_id: int, http_request: Request = None) -> dict:
     """Mark a page as needing a second review."""
+    project_id = _project_id_for_page(page_id)
+    if project_id is None:
+        raise HTTPException(status_code=404, detail="Page not found")
+    _check_project_role(project_id, _resolve_user_id(http_request), ("Owner", "Project Manager", "Translator"))
     try:
         flag_page_for_second_review(page_id)
     except ReviewServiceError as exc:
@@ -1749,7 +1822,11 @@ def flag_page(page_id: int) -> dict:
 
 
 @router.get("/pages/{page_id}/download")
-def download_page(page_id: int):
+def download_page(page_id: int, http_request: Request = None):
+    project_id = _project_id_for_page(page_id)
+    if project_id is None:
+        raise HTTPException(status_code=404, detail="Page not found")
+    _check_project_role(project_id, _resolve_user_id(http_request), ("Owner", "Project Manager", "Typesetter"))
     db = SessionLocal()
     try:
         page = db.query(ComicPage).filter(ComicPage.id == page_id).first()
