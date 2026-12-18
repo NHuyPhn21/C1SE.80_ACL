@@ -58,7 +58,7 @@ Dịch thủ công một chương manga đen trắng (20–30 trang) thường m
 
 ACL áp dụng **Kiến trúc Client–Server 4 tầng** kết hợp **Hàng đợi xử lý nền 1-worker (Async Worker Queue)** theo mô hình *Modular Monolith* gọn nhẹ, ổn định trên phần cứng GPU phổ thông:
 
-![C4 Container Architecture](docs/figures/slide_c4_container_architecture.png)
+![C4 Container Architecture](docs/figures/slide_c4_container_architecture_v2.png)
 
 | Thành phần | Công nghệ sử dụng | Lý do lựa chọn & Vai trò |
 | :--- | :--- | :--- |
