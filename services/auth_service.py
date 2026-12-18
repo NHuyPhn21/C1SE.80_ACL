@@ -21,6 +21,7 @@ from services.error_handler import from_exception, from_http_response
 from backend.database import SessionLocal, init_db
 from backend.models import PasswordResetToken
 from backend.models import User as DatabaseUser
+from backend.sessions import revoke_user_sessions
 
 
 load_dotenv()
@@ -396,7 +397,7 @@ class SqliteAuthService(AuthService):
                 PasswordResetToken(
                     user_id=user.id,
                     token_hash=_hash_reset_token(token),
-                    expires_at=now + timedelta(minutes=15),
+                    expires_at=now + timedelta(minutes=30),
                 )
             )
             db.commit()
@@ -434,6 +435,7 @@ class SqliteAuthService(AuthService):
                 PasswordResetToken.used_at.is_(None),
             ).update({PasswordResetToken.used_at: now}, synchronize_session=False)
             db.commit()
+            revoke_user_sessions(reset.user_id)
         except AuthServiceError:
             db.rollback()
             raise

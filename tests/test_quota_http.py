@@ -9,6 +9,11 @@ from services.settings_service import SettingsServiceError
 
 
 class QuotaHttpTests(unittest.TestCase):
+    def setUp(self) -> None:
+        role_check = patch("backend.api._check_project_role")
+        role_check.start()
+        self.addCleanup(role_check.stop)
+
     @patch("backend.api.SettingsService")
     @patch("backend.api.SessionLocal")
     def test_queue_start_returns_429_when_quota_exceeded(

@@ -1,12 +1,14 @@
 import unittest
 from datetime import UTC, datetime, timedelta
 
+from fastapi import HTTPException, Request
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.database import Base
 from backend.models import PasswordResetToken, Project, User
+from backend.sessions import authenticate_request, create_session
 from services.auth_service import AuthServiceError, SqliteAuthService, verify_password
 from services.team_service import TeamService, TeamServiceError
 
@@ -46,13 +48,23 @@ class SqliteAuthAndTeamTests(unittest.TestCase):
             self.auth.register("Other", "huy@example.com", "password123")
 
     def test_password_reset_token_is_single_use_and_changes_password(self) -> None:
-        self.auth.register("Huy Phan", "huy@example.com", "password123")
+        registered = self.auth.register("Huy Phan", "huy@example.com", "password123")
+        create_session("test-reset-session", int(registered.user.id), 3600)
+        request = Request({
+            "type": "http",
+            "method": "GET",
+            "headers": [(b"authorization", b"Bearer test-reset-session")],
+        })
+        self.assertEqual(authenticate_request(request), int(registered.user.id))
 
         token = self.auth.request_password_reset("huy@example.com")
 
         self.assertIsNotNone(token)
         self.assertTrue(self.auth.verify_password_reset_token(str(token)))
         self.auth.reset_password(str(token), "newpassword123")
+        with self.assertRaises(HTTPException) as expired_session:
+            authenticate_request(request)
+        self.assertEqual(expired_session.exception.status_code, 401)
         self.assertFalse(self.auth.verify_password_reset_token(str(token)))
         with self.assertRaises(AuthServiceError):
             self.auth.login("huy@example.com", "password123", False)

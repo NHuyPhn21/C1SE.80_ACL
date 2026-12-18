@@ -12,6 +12,7 @@ import io
 import json
 import re
 import shutil
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from urllib.parse import parse_qs, urlparse
 from unittest.mock import patch
 
 from fastapi import HTTPException, UploadFile
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -28,6 +30,9 @@ from backend.database import Base
 from backend.image_utils import BASE_DIR
 from backend.models import Chapter, ComicPage, Project, ProjectMembership, QueueTask, TextRegion, User
 from backend.schemas import ChapterCreateRequest, ProjectCreateRequest, ProjectUpdateRequest
+from backend.sessions import create_session, revoke_session
+from fastapi_app import app
+from services.auth_service import SqliteAuthService, hash_password
 from services.team_service import TeamService
 from services.workspace_service import WorkspaceService
 
@@ -53,6 +58,9 @@ class _InMemoryUploadFile:
 
 class _DirectTestClient:
     """In-process dispatcher for backend.api routes that avoids socket/httpx version issues."""
+
+    def __init__(self) -> None:
+        self.user_id: int | None = None
 
     def _call(self, fn, *args, **kwargs) -> _TestResponse:
         try:
@@ -85,6 +93,7 @@ class _DirectTestClient:
                 api_module.create_chapter,
                 int(m_chap.group(1)),
                 ChapterCreateRequest(**json),
+                user_id=self.user_id,
             )
 
         if path == "/api/upload":
@@ -93,7 +102,7 @@ class _DirectTestClient:
             chapter_id = params.get("chapter_id") if params else None
             upload_file = _InMemoryUploadFile(filename=filename, content=content)
             try:
-                coro = api_module.upload_page(file=upload_file, chapter_id=chapter_id)  # type: ignore[arg-type]
+                coro = api_module.upload_page(file=upload_file, chapter_id=chapter_id, user_id=self.user_id)  # type: ignore[arg-type]
                 try:
                     coro.send(None)
                 except StopIteration as stop:
@@ -158,8 +167,9 @@ class WorkspaceUploadIntegrationTests(unittest.TestCase):
         self.TestingSessionLocal = sessionmaker(
             autocommit=False, autoflush=False, bind=self.engine
         )
-        self.temp_uploads_dir = BASE_DIR / "data" / "raw_images" / "_test_uploads_tmp"
-        self.temp_uploads_dir.mkdir(parents=True, exist_ok=True)
+        uploads_parent = BASE_DIR / "data" / "raw_images"
+        uploads_parent.mkdir(parents=True, exist_ok=True)
+        self.temp_uploads_dir = Path(tempfile.mkdtemp(prefix="_test_uploads_", dir=uploads_parent))
 
         # Patch SessionLocal across backend.api, backend.database, and services
         self.patchers = [
@@ -206,6 +216,7 @@ class WorkspaceUploadIntegrationTests(unittest.TestCase):
         db.refresh(self.translator)
         db.refresh(self.typesetter)
         db.refresh(self.other_owner)
+        self.client.user_id = self.owner.id
         db.close()
 
     def tearDown(self) -> None:
@@ -252,8 +263,71 @@ class WorkspaceUploadIntegrationTests(unittest.TestCase):
         db = self.TestingSessionLocal()
         db.add(ProjectMembership(project_id=project_id, user_id=self.translator.id, project_role="Translator"))
         db.add(ProjectMembership(project_id=project_id, user_id=self.typesetter.id, project_role="Typesetter"))
+        db.get(User, self.owner.id).password_hash = hash_password("password123")
+        db.get(User, self.translator.id).password_hash = hash_password("password123")
         db.commit()
         db.close()
+
+        http = TestClient(app)
+        with patch(
+            "backend.api.SqliteAuthService",
+            lambda: SqliteAuthService(self.TestingSessionLocal, initialize_database=False),
+        ):
+            translator_login = http.post("/api/auth/login", json={"email": self.translator.email, "password": "password123"})
+            owner_login = http.post("/api/auth/login", json={"email": self.owner.email, "password": "password123"})
+        self.assertEqual(translator_login.status_code, 200)
+        self.assertEqual(owner_login.status_code, 200)
+        translator_token = translator_login.json()["tokens"]["access_token"]
+        owner_token = owner_login.json()["tokens"]["access_token"]
+        self.addCleanup(revoke_session, translator_token)
+        self.addCleanup(revoke_session, owner_token)
+        payload = {"title": "Changed", "description": "Changed"}
+        self.assertEqual(
+            http.put(
+                f"/api/projects/{project_id}", json=payload,
+                headers={"X-User-Id": str(self.owner.id)},
+            ).status_code,
+            401,
+        )
+        self.assertEqual(
+            http.put(
+                f"/api/projects/{project_id}?user_id={self.owner.id}",
+                json=payload,
+                headers={"Authorization": f"Bearer {translator_token}"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            http.put(
+                f"/api/projects/{project_id}",
+                json=payload,
+                headers={"Authorization": f"Bearer {translator_token}", "X-User-Id": str(self.owner.id)},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            http.post(
+                f"/api/projects/{project_id}/members",
+                json={"email": "new@example.com", "role": "Translator"},
+                headers={"Authorization": f"Bearer {translator_token}"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            http.delete(
+                f"/api/settings/logs?user_id={self.translator.id}",
+                headers={"Authorization": f"Bearer {translator_token}"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            http.put(
+                f"/api/projects/{project_id}",
+                json=payload,
+                headers={"Authorization": f"Bearer {owner_token}"},
+            ).status_code,
+            200,
+        )
 
         # Translator attempts PUT -> 403 Forbidden
         put_trans = self.client.put(
@@ -394,6 +468,20 @@ class WorkspaceUploadIntegrationTests(unittest.TestCase):
             self.assertEqual(page_data["page_number"], expected_num)
             self.assertEqual(page_data["status"], "EXTRACTED")
             self.assertEqual(len(page_data["regions"]), 1)
+
+        http = TestClient(app)
+        create_session("test-media-owner", self.owner.id, 3600)
+        create_session("test-media-outsider", self.other_owner.id, 3600)
+        self.addCleanup(revoke_session, "test-media-owner")
+        self.addCleanup(revoke_session, "test-media-outsider")
+        with patch("fastapi_app.SessionLocal", self.TestingSessionLocal):
+            self.assertEqual(http.get(page_data["original_url"]).status_code, 401)
+            self.assertEqual(
+                http.get(page_data["original_url"], headers={"Authorization": "Bearer test-media-outsider"}).status_code,
+                403,
+            )
+            http.cookies.set("acl_session", "test-media-owner")
+            self.assertEqual(http.get(page_data["original_url"]).status_code, 200)
 
     def test_upload_unsupported_formats_returns_415(self) -> None:
         """Upload rejects .pdf, .txt, .exe with HTTP 415 Unsupported Media Type."""
