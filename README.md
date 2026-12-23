@@ -1,7 +1,6 @@
-# ACL — Automated Comic Localization (C1SE.80)
+# ACL — Automated Comic Localization
 
-> **Nền tảng Web AI Lai & Human-in-the-Loop hỗ trợ dịch và biên tập truyện tranh Nhật → Việt đầu-cuối**  
-> **Capstone Project 1 (CMU-SE 450)** · Trường Quốc tế, Đại học Duy Tân (Duy Tan University) · **Giảng viên hướng dẫn:** TS. Lê Thanh Long
+> **Nền tảng Web AI Lai & Human-in-the-Loop hỗ trợ dịch và biên tập truyện tranh Nhật → Việt đầu-cuối**
 
 [![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)](#5-yêu-cầu-hệ-thống--cài-đặt)
 [![FastAPI](https://img.shields.io/badge/FastAPI-REST_%26_SSE-009688?logo=fastapi&logoColor=white)](#2-kiến-trúc-hệ-thống--công-nghệ)
@@ -9,9 +8,6 @@
 [![YOLOv8n](https://img.shields.io/badge/YOLOv8n-94.65%25_mAP%400.50-047857)](#4-kết-quả-đánh-giá-thực-nghiệm-manga109-8020)
 [![MangaOCR](https://img.shields.io/badge/MangaOCR-94.85%25_Accuracy-0E7490)](#4-kết-quả-đánh-giá-thực-nghiệm-manga109-8020)
 [![Tests](https://img.shields.io/badge/QA-75_E2E_Cases_%2B_90_Pytest-2563EB)](#8-chạy-kiểm-thử-tự-động-automated-tests)
-
-- **Live HTTPS Demo:** https://cheddar-blatantly-rundown.ngrok-free.dev
-- **GitHub Repository:** https://github.com/NHuyPhn21/C1SE.80_ACL
 
 ---
 
@@ -25,7 +21,6 @@
 6. [Hướng dẫn chạy ứng dụng (3 chế độ)](#6-hướng-dẫn-chạy-ứng-dụng-3-chế-độ)
 7. [Cấu trúc thư mục dự án](#7-cấu-trúc-thư-mục-dự-án)
 8. [Chạy kiểm thử tự động (Automated Tests)](#8-chạy-kiểm-thử-tự-động-automated-tests)
-9. [Đội ngũ phát triển (Team C1SE.80)](#9-đội-ngũ-phát-triển-team-c1se80)
 
 ---
 
@@ -46,19 +41,11 @@ Dịch thủ công một chương manga đen trắng (20–30 trang) thường m
    - Tách mặt nạ hình thái học bảo toàn viền đen bóng thoại + **Adaptive Clean Fill & OpenCV Telea** xóa sạch chữ Nhật trong ~1.9 giây/trang.
    - **Pillow Contour-Aware Typesetting** dàn chữ tiếng Việt ôm khít đường cong elip bóng thoại, chống tràn viền và xuất gói **Chapter ZIP** kèm `RELEASE_MANIFEST.txt`.
 
-### Giao diện thực tế
-
-| Interactive Review Studio (Kiểm duyệt OCR & Box) | Typesetting Studio (Đối chiếu & Tinh chỉnh Tiếng Việt) |
-| :---: | :---: |
-| ![Review Studio](docs/figures/poster/showcase_v2_review_wide.png) | ![Typesetting Studio](docs/figures/poster/showcase_v2_typesetting_wide.png) |
-
 ---
 
 ## 2. Kiến trúc hệ thống & Công nghệ
 
 ACL áp dụng **Kiến trúc Client–Server 4 tầng** kết hợp **Hàng đợi xử lý nền 1-worker (Async Worker Queue)** theo mô hình *Modular Monolith* gọn nhẹ, ổn định trên phần cứng GPU phổ thông:
-
-![C4 Container Architecture](docs/figures/slide_c4_container_architecture_v2.png)
 
 | Thành phần | Công nghệ sử dụng | Lý do lựa chọn & Vai trò |
 | :--- | :--- | :--- |
@@ -101,7 +88,7 @@ Backend xác thực phiên đăng nhập trước khi kiểm tra vai trò; ID do
 | **Đọc chữ Nhật (`MangaOCR`)** | `≥ 80%` | **94.85%** | Đúng `442 / 466` ký tự (`CER = 5.15%`) trên 37 bóng thoại kiểm thử độc lập |
 | **Tốc độ xử lý ước tính** | `< 30 s / ảnh` | **6.36 s / ảnh (ước tính)** | Đo local sau warm-up: `3.05 s` phát hiện/OCR + `1.91 s` tẩy/dàn chữ mẫu; cộng `1.4 s` giả định cho Cloud API, không phải thời gian API đã đo. |
 | **Thời gian làm thủ công tiết kiệm** | `Tới 80%` | **~80%** | Pilot thực tế 2 trang đôi (37 bóng): giảm từ `~15 phút` xuống `~3 phút` |
-| **Kiểm thử chất lượng (QA)** | `100% Pass` | **75 / 75** & **90 / 90** | `75` kịch bản chức năng/E2E (`73` tự động API & Playwright, `1` kiểm tra trực quan thủ công, `1` chờ tự động hóa) + `90` bài hồi quy `Pytest` |
+| **Kiểm thử chất lượng (QA)** | `100% Pass` | **75 / 75** & **90 / 90** | `75` kịch bản chức năng/E2E (`74` tự động API & Playwright, `1` kiểm tra trực quan thủ công, `75/75 Passed`) + `90` bài kiểm thử `Pytest` (`90/90 Passed`) |
 
 ---
 
@@ -201,7 +188,7 @@ Phù hợp khi trình diễn Live Demo mà không cần giữ cửa sổ termina
 ## 7. Cấu trúc thư mục dự án
 
 ```text
-C1SE.80_ACL/
+ACL/
 ├── ai_core/                     # Lõi AI: Huấn luyện YOLOv8n, MangaOCR + Voronoi, DeepL/Gemini + Glossary
 │   ├── split_data.py            # Chia tập dữ liệu Manga109 80/20 & khử trùng SHA-256
 │   ├── train_yolo.py            # Script fine-tune YOLOv8n (50 epochs)
@@ -220,7 +207,6 @@ C1SE.80_ACL/
 ├── models/yolo/manga_v14/       # Trọng số YOLOv8n đã fine-tune (weights/best.pt - 6.2 MB)
 ├── assets/fonts/                # Bộ font tiếng Việt chuyên dụng cho truyện tranh
 ├── data/                        # Thư mục lưu ảnh tải lên, mask, ảnh sạch & ảnh thành phẩm (gitignored)
-├── docs/                        # Hồ sơ thiết kế, báo cáo kỹ thuật, kiểm thử, Slide & Poster A0
 ├── tests/                       # Bộ Unit & Integration Tests tự động (Pytest)
 ├── fastapi_app.py               # Điểm vào ứng dụng FastAPI & phục vụ SPA một cổng
 ├── setup_db.py                  # Script khởi tạo nhanh cơ sở dữ liệu acl.db
@@ -235,7 +221,7 @@ C1SE.80_ACL/
 Chạy bộ kiểm thử tự động bằng `pytest` trong môi trường ảo `venv`:
 
 ```powershell
-.\venv\Scripts\python.exe -m pytest tests/test_translator_glossary.py tests/test_settings_and_typesetting.py tests/test_api_quota.py tests/test_quota_http.py tests/test_queue_stream.py tests/test_workspace_upload_integration.py tests/test_review_typeset_api.py tests/test_workspace_and_queue.py tests/test_quan_workspace_queue.py tests/test_sqlite_auth_and_team.py tests/test_review_service.py tests/test_auth_service.py tests/test_password_reset_mailer.py tests/test_error_handler.py -q
+.\venv\Scripts\python.exe -m pytest -q -p no:cacheprovider
 ```
 
 Kiểm tra nhanh biên dịch TypeScript & đóng gói giao diện Frontend:
@@ -243,17 +229,3 @@ Kiểm tra nhanh biên dịch TypeScript & đóng gói giao diện Frontend:
 ```powershell
 npm --prefix frontend run build
 ```
-
----
-
-## 9. Đội ngũ phát triển (Team C1SE.80)
-
-Đồ án **Capstone Project 1 (CMU-SE 450)** — Khoa Khoa học Máy tính / Trường Quốc tế, **Đại học Duy Tân (Duy Tan University)**:
-
-- **Giảng viên hướng dẫn (Mentor):** TS. Lê Thanh Long (*Dr. Le Thanh Long*)
-- **Thành viên nhóm C1SE.80:**
-  - **Phan Nhật Huy (Lead / Scrum Master)** — Backend Architecture, Fine-tuned YOLOv8n, MangaOCR, Image Cleaning & Queue Worker
-  - **Phan Văn Quân (Product Owner)** — System Analysis (SRS/SAD), Workspace & Project RBAC, QA Testing
-  - **Lê Châu Thiên Phú (Developer)** — Interactive Review Studio Canvas, Draft/Undo & Typesetting Studio
-  - **Phan Thanh Hoàng (Developer)** — UI/UX System, Chapter Upload, Custom Glossary & Live SSE Queue Monitor
-  - **Phan Nhật Huy (Developer / QA)** — Authentication, SMTP Password Recovery & 75 End-to-End Test Cases
