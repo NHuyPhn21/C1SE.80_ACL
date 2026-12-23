@@ -26,13 +26,17 @@ from services.typesetting_service import TypesettingServiceError, save_translati
 class ReviewEndpointTests(unittest.TestCase):
     @patch("backend.api._page_response", return_value={"id": 5, "status": "REVIEW_DRAFT"})
     @patch("backend.api.save_ocr_draft", return_value=1)
-    def test_ocr_draft_endpoint_saves_without_translating(self, save, _page) -> None:
+    @patch("backend.api._check_project_role")
+    @patch("backend.api._project_id_for_page", return_value=1)
+    def test_ocr_draft_endpoint_saves_without_translating(self, _project, _role, save, _page) -> None:
         result = save_page_ocr_draft(5, OcrDraftRequest(regions={3: "  hello "}))
         save.assert_called_once_with(5, {3: "  hello "})
         self.assertEqual(result["status"], "REVIEW_DRAFT")
 
     @patch("backend.api.save_ocr_draft", side_effect=ReviewServiceError("Page not found."))
-    def test_ocr_draft_missing_page_is_404(self, _save) -> None:
+    @patch("backend.api._check_project_role")
+    @patch("backend.api._project_id_for_page", return_value=1)
+    def test_ocr_draft_missing_page_is_404(self, _project, _role, _save) -> None:
         with self.assertRaises(HTTPException) as ctx:
             save_page_ocr_draft(9, OcrDraftRequest(regions={}))
         self.assertEqual(ctx.exception.status_code, 404)

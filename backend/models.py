@@ -5,6 +5,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -24,7 +25,7 @@ class User(Base):
     __tablename__ = 'users'
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    username = Column(String(256), nullable=False)
+    username = Column(String(256), nullable=False, unique=True)
     email = Column(String(256), nullable=False, unique=True, index=True)
     password_hash = Column(Text, nullable=False)
     role = Column(String(50), nullable=False, default='USER')
@@ -42,7 +43,7 @@ class PasswordResetToken(Base):
     __tablename__ = 'password_reset_tokens'
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    user_id = Column(Integer, ForeignKey('users.id'), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
     token_hash = Column(String(64), nullable=False, unique=True, index=True)
     expires_at = Column(DateTime, nullable=False)
     used_at = Column(DateTime, nullable=True)
@@ -55,7 +56,7 @@ class Project(Base):
     __tablename__ = 'projects'
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    owner_id = Column(Integer, ForeignKey('users.id'), nullable=False, index=True)
+    owner_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
     title = Column(String(256), nullable=False)
     description = Column(Text, nullable=True)
     created_at = Column(DateTime, default=func.now(), nullable=False)
@@ -75,8 +76,8 @@ class ProjectMembership(Base):
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    project_id = Column(Integer, ForeignKey('projects.id'), nullable=False, index=True)
-    user_id = Column(Integer, ForeignKey('users.id'), nullable=False, index=True)
+    project_id = Column(Integer, ForeignKey('projects.id', ondelete='CASCADE'), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
     project_role = Column(String(50), nullable=False)
     joined_at = Column(DateTime, default=func.now(), nullable=False)
 
@@ -88,7 +89,7 @@ class ApiKeyConfig(Base):
     __tablename__ = 'api_key_configs'
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    project_id = Column(Integer, ForeignKey('projects.id'), nullable=False, index=True)
+    project_id = Column(Integer, ForeignKey('projects.id', ondelete='CASCADE'), nullable=False, index=True)
     provider = Column(String(100), nullable=False)
     encrypted_key = Column(Text, nullable=False)
     is_active = Column(Boolean, nullable=False, default=True)
@@ -103,7 +104,7 @@ class CustomGlossary(Base):
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    project_id = Column(Integer, ForeignKey('projects.id'), nullable=False, index=True)
+    project_id = Column(Integer, ForeignKey('projects.id', ondelete='CASCADE'), nullable=False, index=True)
     source_term = Column(String(256), nullable=False)
     target_term = Column(String(256), nullable=False)
     created_at = Column(DateTime, default=func.now(), nullable=False)
@@ -117,9 +118,12 @@ class CustomGlossary(Base):
 
 class Chapter(Base):
     __tablename__ = 'chapters'
+    __table_args__ = (
+        UniqueConstraint('project_id', 'chapter_number', name='uq_chapters_project_number'),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    project_id = Column(Integer, ForeignKey('projects.id'), nullable=False, index=True)
+    project_id = Column(Integer, ForeignKey('projects.id', ondelete='CASCADE'), nullable=False, index=True)
     chapter_number = Column(Integer, nullable=False)
     chapter_name = Column(String(256), nullable=True)
     created_at = Column(DateTime, default=func.now(), nullable=False)
@@ -131,9 +135,12 @@ class Chapter(Base):
 
 class ComicPage(Base):
     __tablename__ = 'comic_pages'
+    __table_args__ = (
+        UniqueConstraint('chapter_id', 'page_number', name='uq_comic_pages_chapter_page'),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    chapter_id = Column(Integer, ForeignKey('chapters.id'), nullable=False, index=True)
+    chapter_id = Column(Integer, ForeignKey('chapters.id', ondelete='CASCADE'), nullable=False, index=True)
     page_number = Column(Integer, nullable=False)
     original_path = Column(String(500), nullable=False)
     clean_path = Column(String(500), nullable=True)
@@ -154,7 +161,7 @@ class QueueTask(Base):
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    chapter_id = Column(Integer, ForeignKey('chapters.id'), nullable=False, index=True)
+    chapter_id = Column(Integer, ForeignKey('chapters.id', ondelete='CASCADE'), nullable=False, index=True)
     status = Column(String(50), nullable=False, default='QUEUED')
     progress_percent = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime, default=func.now(), nullable=False)
@@ -168,7 +175,7 @@ class TextRegion(Base):
     __tablename__ = 'text_regions'
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    page_id = Column(Integer, ForeignKey('comic_pages.id'), nullable=False, index=True)
+    page_id = Column(Integer, ForeignKey('comic_pages.id', ondelete='CASCADE'), nullable=False, index=True)
     bbox_json = Column(String(500), nullable=False)
     original_text = Column(Text, nullable=True)
     translated_text = Column(Text, nullable=True)
@@ -183,7 +190,7 @@ class SystemLog(Base):
     __tablename__ = 'system_logs'
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    task_id = Column(Integer, ForeignKey('queue_tasks.id'), nullable=False, index=True)
+    task_id = Column(Integer, ForeignKey('queue_tasks.id', ondelete='CASCADE'), nullable=False, index=True)
     level = Column(String(50), nullable=False)
     message = Column(Text, nullable=False)
     timestamp = Column(DateTime, default=func.now(), nullable=False)
@@ -193,11 +200,14 @@ class SystemLog(Base):
 
 class ApiUsage(Base):
     __tablename__ = "api_usage"
+    __table_args__ = (
+        Index("ix_api_usage_project_created", "project_id", "created_at"),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     project_id = Column(
         Integer,
-        ForeignKey("projects.id"),
+        ForeignKey("projects.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
